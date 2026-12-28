@@ -1,4 +1,18 @@
-# HKG Virtual Around View (`vav-probe` v0.5.19)
+# CN7NPE Virtual Around View (`vav-probe` v0.5.20 · HMG-API 2.0)
+
+2026 현대 아반떼 N (`CN7NPE.KOR.0000.V039.001.260902`, `tcc803x`, 6단 수동변속기 6MT, 19" `245/35R19`, Gen5W Android 4.4.2 API 19, `1920×720@60fps`, Mali-400 MP2 OpenGL ES 2.0)용 **단일 후방카메라 기반 실시간 가상 어라운드뷰(BEV 모자이킹 + 투명 차체 바닥뷰 + USB H.264 녹화)** 독립 저장소입니다.
+
+> **CN7NPE 전용 문서 · 에이전트 · 스킬 · 이력 DB**
+> - [AGENTS.md](AGENTS.md) · [docs/RULES.md](docs/RULES.md) — AI 작업 규칙, Fail-Closed 게이트, 6MT 안전 가드, 스텁·OEM 에셋 격리
+> - [CN7NPE_PORTING.md](CN7NPE_PORTING.md) · [docs/TECHNICAL_GUIDE.md](docs/TECHNICAL_GUIDE.md) — `tcc803x` ODEX 정적 분석, Option B 광학, 19" `245/35R19` 제원, `Protected.java` 예외
+> - [docs/BUILD_AND_TEST.md](docs/BUILD_AND_TEST.md) — `scripts/build.ps1`, `HostTests` (9,000+ checks), API 19 v1 서명, `cal_studio.py`
+> - [docs/ISSUES_AND_IMPROVEMENTS.md](docs/ISSUES_AND_IMPROVEMENTS.md) — `Protected.java` 차단, 6MT `fused=1`, 곡선 주차선, PGS 잔상, 19" 윤거, USB 2단계 배너 등 전 문제·개선 이력
+> - [docs/history/HISTORY_SUMMARY.md](docs/history/HISTORY_SUMMARY.md) · [docs/history/dev_history.db](docs/history/dev_history.db) — 대화·개발 이력 DB (`python tools\query_history.py --search "<키워드>"`)
+> - [.github/agents/](.github/agents) · [.github/skills/](.github/skills) — VAV 전용 AI 에이전트 2종 및 스킬 3종
+
+---
+
+## 기반 프로젝트 안내 (`HKG Virtual Around View` v0.5.19+)
 
 기아 니로 EV(`DE22EV.KOR.S5W_M`, Gen5W Android 4.4.2 API 19, `1920x720@60fps`, Mali-400 MP2 OpenGL ES 2.0) 순정 헤드유닛에서 **후방카메라 1개 기반 실시간 가상 어라운드뷰(VisioPark 1 스타일 시간차 BEV 모자이킹)**를 구현한 **HMG-API / NEMESIS 패키지**입니다.
 

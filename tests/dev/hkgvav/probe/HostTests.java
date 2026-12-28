@@ -5,12 +5,20 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import dev.hkgvav.dashboard.DashboardModel;
 
 /**
@@ -183,7 +191,126 @@ public final class HostTests {
                 + ", SAS=" + sig.fnCount(CanSignals.FN_SAS11) + ")");
     }
 
+    private static void testCn7npe() {
+        VehicleProfile p = VehicleProfile.CN7NPE;
+        for (String id : new String[]{"CN7NCS.S5BM", "cn7npe", "CN7NPE", "wp_daudioplus_cn7npe_kr"}) {
+            check(VehicleProfile.forDevice(id, "tcc803x") == p, "CN7NPE marker " + id);
+            check(VehicleProfile.forRuntime("tcc803x", "HYUNDAISE", id) == p, "onebin precedence");
+            check(VehicleProfile.forRuntime("tcc897x", id) == VehicleProfile.UNKNOWN, "board conflict");
+        }
+        for (String id : new String[]{"HYUNDAISE", "CN7PE", "CN7HEV", "IKPE2", "DE22EV"}) {
+            check(VehicleProfile.forDevice(id, "tcc803x") != p, "not CN7NPE: " + id);
+        }
+        check(VehicleProfile.forRuntime("tcc803x", "HYUNDAISE").isFailClosed(), "missing onebin");
+        check(VehicleProfile.forRuntime("tcc897x", "OTHER") == VehicleProfile.NIRO_EV, "legacy Niro auto-detect start");
+        check(VehicleProfile.forRuntime("tcc803x", "IKPE2.KOR") == VehicleProfile.IKPE2, "legacy Genesis entry");
+
+        // CN7NPE provisional capture mode: allowed to run live GL + MP4 + raw HSCAN,
+        // while keeping verified flags false and status clearly provisional.
+        check(!p.canVerified && !p.opticsVerified && !p.hooksVerified, "CN7NPE unverified flags");
+        check(!p.isFailClosed() && p.isProvisional(), "CN7NPE provisional capture enabled");
+        check("CN7NPE [PROV CAL/CAN]".equals(p.statusTag()), "CN7NPE provisional label");
+        check(Arrays.equals(p.carDrawableNames(), new String[]{"cam_pdw_car_cn7npe", "cam_pdw_car"}),
+                "CN7NPE drawable priority");
+        for (VehicleProfile legacy : new VehicleProfile[]{VehicleProfile.NIRO_EV, VehicleProfile.IKPE2}) {
+            check(Arrays.equals(legacy.carDrawableNames(), new String[]{"cam_pdw_car"}), "legacy drawable " + legacy.id);
+        }
+        check(p.fx == 378.2449f && p.fy == 312.1740f && p.k1 == 0.0486f && p.k2 == 0.1185f
+                && p.cx == 635.5f && p.cy == 391.82f, "Option B intrinsics");
+        check(p.pitchDeg == 23.7049f && p.rollDeg == 0.1500f && p.yawDeg == 1.0f
+                && p.camZ == 0.9137f && p.camX == -1.030f, "Option B extrinsics (before trims)");
+        check(p.defaultSteerRatio == 13.2 && p.minVPx == 320f && p.bumperVEdge == 635f
+                && p.bumperVArch == 28f, "Option B steering ratio and mask");
+        double[] uv = new double[2];
+        check(VavCalibration.projectGroundToImage(p, -2.0, 0.0, 0.0, uv), "CN7NPE provisional projection");
+
+        VavMesh cnMesh = VavMesh.forProfileAndPitch(VehicleProfile.CN7NPE, 2.0);
+        VavMesh.FuseMesh fuse = cnMesh.fuse;
+        check(fuse.indexCount > 200 && cnMesh.wedge.indexCount > 100, "CN7NPE emitted mesh triangles");
+        check(fuse.minXv <= -3.8f && fuse.maxYv >= 3.2f && fuse.minYv <= -3.2f, "CN7NPE wide fuse bounds");
+        double radius = Math.hypot(fuse.minXv - 0.70, Math.max(Math.abs(fuse.minYv), Math.abs(fuse.maxYv)));
+        check(radius < 6.60, "CN7NPE fuse inside active toroidal window: " + radius);
+        System.out.printf(Locale.US, "CN7NPE emitted fuse minX=%.6f Y=[%.6f,%.6f] radius=%.6f m%n",
+                fuse.minXv, fuse.minYv, fuse.maxYv, radius);
+        float sweet = Float.POSITIVE_INFINITY;
+        float far = Float.POSITIVE_INFINITY;
+        float side = Float.POSITIVE_INFINITY;
+        for (int b = 0; b < fuse.vertices.length; b += VavMesh.FUSE_FLOATS_PER_VERT) {
+            float[] v = fuse.vertices;
+            check(v[b+2] >= 0 && v[b+2] <= 1 && v[b+3] >= 0 && v[b+3] <= 1, "CN7NPE fuse UV");
+            if (v[b+4] < 0.02f) continue;  // invisible or clipped vertices cannot win the depth test
+            double dBeh = p.camX - v[b];
+            if (Math.abs(dBeh - 0.65) <= 0.08 && v[b+1] == 0) sweet = Math.min(sweet, v[b+6]);
+            if (dBeh >= 2.60) far = Math.min(far, v[b+6]);
+            if (Math.abs(v[b+1]) >= 2.80) side = Math.min(side, v[b+6]);
+        }
+        check(sweet < 0.20f, "CN7NPE sweet spot depth " + sweet);
+        check(far > 0.70f && far <= 0.95f && side > 0.70f && side <= 0.95f,
+                "CN7NPE far/side depths lose to near: " + far + "/" + side);
+        float[] w = cnMesh.wedge.vertices;
+        for (int b = 0; b < w.length; b += VavMesh.WEDGE_FLOATS_PER_VERT) {
+            check(w[b+2] >= 0 && w[b+2] <= 1 && w[b+3] >= 0 && w[b+3] <= 1, "CN7NPE wedge UV");
+        }
+
+        // 6MT guard: on provisional CN7NPE, unknown/neutral gear while moving marks uncertain
+        // and does not integrate with a guessed direction.
+        OdometryTracker cnOdom = new OdometryTracker();
+        cnOdom.setVehicleProfile(p);
+        CanSignals.Snapshot mtSnap = new CanSignals.Snapshot();
+        mtSnap.gear = 1; // e.g. 1st gear or non-R/non-D raw value
+        mtSnap.whlFl = mtSnap.whlFr = mtSnap.whlRl = mtSnap.whlRr = 6.0;
+        cnOdom.onTelemetry(CanSignals.FN_WHL_SPD11, mtSnap, 100);
+        cnOdom.onTelemetry(CanSignals.FN_WHL_SPD11, mtSnap, 200);
+        OdometryTracker.Pose mtPose = new OdometryTracker.Pose();
+        check(cnOdom.poseAt(200, mtPose), "CN7NPE odometry pose recorded");
+        check(mtPose.directionUncertain, "CN7NPE 6MT unknown gear marks uncertain");
+        check(Math.abs(mtPose.x) < 1e-6 && Math.abs(mtPose.y) < 1e-6, "CN7NPE 6MT no guessed integration");
+
+        // Confirmed reverse (gear=7 from RearCamera.getGearStatus()==1) MUST integrate backward cleanly.
+        OdometryTracker cnRevOdom = new OdometryTracker();
+        cnRevOdom.setVehicleProfile(p);
+        CanSignals.Snapshot revSnap = new CanSignals.Snapshot();
+        revSnap.gear = 7;
+        revSnap.sasDeg = 0.0;
+        revSnap.whlFl = revSnap.whlFr = revSnap.whlRl = revSnap.whlRr = 5.4; // 1.5 m/s
+        for (int t = 100; t <= 500; t += 100) {
+            cnRevOdom.onTelemetry(CanSignals.FN_WHL_SPD11, revSnap, t);
+        }
+        OdometryTracker.Pose revPose = new OdometryTracker.Pose();
+        check(cnRevOdom.poseAt(500, revPose), "CN7NPE 6MT reverse pose recorded");
+        check(!revPose.directionUncertain && revPose.gear == 7, "CN7NPE 6MT reverse gear certain");
+        check(revPose.x < -0.5 && revPose.cumDistM > 0.5, "CN7NPE 6MT reverse integrates distance: x=" + revPose.x);
+
+        // UNKNOWN remains strictly fail-closed.
+        VehicleProfile unk = VehicleProfile.UNKNOWN;
+        check(unk.isFailClosed() && !unk.isProvisional(), "UNKNOWN fail-closed");
+        check("UNKNOWN [UNVERIFIED CAL/CAN]".equals(unk.statusTag()), "UNKNOWN label");
+        check(!VavCalibration.projectGroundToImage(unk, -2, 0, 0, new double[2]), "UNKNOWN no projection");
+        for (VehicleProfile legacy : new VehicleProfile[]{VehicleProfile.NIRO_EV, VehicleProfile.IKPE2}) {
+            check(legacy.canVerified && legacy.opticsVerified && legacy.hooksVerified && !legacy.isProvisional(), "legacy gates");
+        }
+        OdometryTracker odom = new OdometryTracker();
+        odom.setVehicleProfile(unk);
+        CanSignals signals = new CanSignals(unk, true);
+        signals.setSink((fn, snap, time) -> { throw new AssertionError("UNKNOWN dispatch"); });
+        for (int fn = 0; fn < 256; fn++) {
+            signals.onRecord(fn, new byte[8], 0, 8, 10);
+            check(signals.fnCount(fn) == 0, "UNKNOWN no parse");
+        }
+        CanSignals.Snapshot snap = new CanSignals.Snapshot();
+        snap.gear = 7;
+        snap.whlFl = snap.whlFr = snap.whlRl = snap.whlRr = 8;
+        odom.onTelemetry(VehicleProfile.IKPE2.fnWhlSpd11, snap, 100);
+        check(signals.profile() == unk && signals.snapshot().rawFn == -1, "UNKNOWN no promotion");
+        check(odom.validWhlCount() == 0 && odom.invalidWhlCount() == 0, "UNKNOWN no wheel samples");
+        OdometryTracker.Pose pose = new OdometryTracker.Pose();
+        check(!odom.poseAt(100, pose), "UNKNOWN no odometry pose");
+    }
+
     public static void main(String[] args) throws Exception {
+        testShaderDeclarations();
+        testFloorView();
+        testCn7npe();
         testFramerAndSignals();
         testLiveCaptureReplay();
         testSummaryFormatting();
@@ -207,6 +334,173 @@ public final class HostTests {
         testCalibrationOverride();
         testDashboardModelParity();
         System.out.println("HostTests: ALL PASSED (" + passed + " checks)");
+    }
+
+    private static void testFloorView() {
+        VehicleProfile p = VehicleProfile.CN7NPE;
+        check(VavGlRenderer.FLOOR_VIEW_CAR_ALPHA == 0.10f, "floor sprite is 90% transparent");
+        check(!VavGlRenderer.isFloorViewEnabled(), "floor view initially off");
+        try {
+            VavGlRenderer.setFloorViewEnabled(true);
+            check(VavGlRenderer.isFloorViewEnabled(), "floor view set on");
+            check(!VavGlRenderer.toggleFloorView() && !VavGlRenderer.isFloorViewEnabled(), "tap off");
+            check(VavGlRenderer.toggleFloorView() && VavGlRenderer.isFloorViewEnabled(), "tap on");
+        } finally {
+            VavGlRenderer.setFloorViewEnabled(false);
+        }
+        check(!VavGlRenderer.isFloorViewEnabled(), "floor view reset");
+        check(VavGlRenderer.supportsFloorView(p) && !VavGlRenderer.supportsFloorView(VehicleProfile.NIRO_EV)
+                && !VavGlRenderer.supportsFloorView(VehicleProfile.IKPE2), "CN7NPE-only control");
+
+        double width = VavGlRenderer.TIRE_WIDTH_M, length = VavGlRenderer.TIRE_LENGTH_M;
+        check(p.trackM == 1.584, "19-inch front track (m)");
+        check(p.rearTrackM == 1.579, "19-inch rear track (m)");
+        double bodyWidth = VavGlRenderer.floorBodyWidthM(p);
+        check(bodyWidth == 1.825, "floor outline excludes mirrors (m)");
+        check(p.widthMirrorsM == 2.040, "sprite quad includes mirrors (m)");
+        check(p.rearTrackM * 0.5 + width * 0.5 <= bodyWidth * 0.5, "rear tire fits inside body");
+        double r = VavGlRenderer.TIRE_CORNER_R_M;
+        int n = VavGlRenderer.WHEEL_VERTS, steps = VavGlRenderer.WHEEL_CORNER_STEPS;
+        check(width == 0.245 && Math.abs(length - 0.6541) < 1e-6, "245/35R19 width and diameter");
+        check(r == 0.060 && r < width/2, "rounded tire shoulder");
+        check(steps == 4 && n == 20 && VavGlRenderer.WHEEL_FLOATS == 40, "wheel template size");
+        double analyticArea = length*width - (4-Math.PI)*r*r;
+        double polyArea = length*width - 4*r*r + 2*steps*r*r*Math.sin(Math.PI/(2*steps));
+        double radiusBound = Math.hypot(length/2-r, width/2-r) + r;
+        double xSpan = VavGlRenderer.VAV_X_MAX - VavGlRenderer.VAV_X_MIN;
+        double yHalf = VavGlRenderer.VAV_Y_HALF;
+        float[] q = new float[2*n], opposite = new float[2*n];
+        double[] x = new double[n], y = new double[n];
+        for (int axle = 0; axle < 2; axle++) {
+            double cx = axle * p.wheelbaseM;
+            double cy = (axle == 0 ? p.rearTrackM : p.trackM) * 0.5;
+            double steer = axle == 0 ? 0 : Math.toRadians(25);
+            VavGlRenderer.computeWheelPolyNdc(cx, cy, steer, q);
+            VavGlRenderer.computeWheelPolyNdc(cx, -cy, -steer, opposite);
+            double c = Math.cos(steer), s = Math.sin(steer);
+            double xSum = 0, ySum = 0, maxRadius = 0;
+            for (int i = 0; i < n; i++) {
+                double xv = VavGlRenderer.VAV_X_MIN + (q[2*i+1]+1.0)*xSpan/2;
+                double yv = -q[2*i]*yHalf;
+                xSum += xv;
+                ySum += yv;
+                // Undo the expected rotation to measure both tires in local metres.
+                x[i] = c*(xv-cx) + s*(yv-cy);
+                y[i] = -s*(xv-cx) + c*(yv-cy);
+                maxRadius = Math.max(maxRadius, Math.hypot(x[i], y[i]));
+                int mirror = (n + 2*(steps+1)-1 - i) % n; // opposite arc, reversed
+                checkClose(q[2*i], -opposite[2*mirror], 1e-6, "mirrored wheel x");
+                checkClose(q[2*i+1], opposite[2*mirror+1], 1e-6, "mirrored wheel y");
+            }
+            checkClose(xSum/n, cx, 1e-6, "wheel axle center (m)");
+            checkClose(ySum/n, cy, 1e-6, "wheel lateral center (m)");
+            double twiceArea = 0, minX = x[0], maxX = x[0], minY = y[0], maxY = y[0];
+            for (int i = 0; i < n; i++) {
+                int j = (i+1) % n;
+                twiceArea += x[i]*y[j] - x[j]*y[i];
+                minX = Math.min(minX,x[i]); maxX = Math.max(maxX,x[i]);
+                minY = Math.min(minY,y[i]); maxY = Math.max(maxY,y[i]);
+                // Every other vertex lies strictly to the left of this perimeter edge.
+                for (int k = 0; k < n; k++) {
+                    if (k == i || k == j) continue;
+                    check((x[j]-x[i])*(y[k]-y[i]) > (y[j]-y[i])*(x[k]-x[i]), "convex wheel");
+                }
+            }
+            checkClose(maxX-minX, length, 1e-6, "wheel length (m)");
+            checkClose(maxY-minY, width, 1e-6, "wheel width (m)");
+            double area = twiceArea/2;
+            checkClose(area, polyArea, 1e-6, "tire polygon area (m2)");
+            check(area < length*width && Math.abs(area/analyticArea-1) < .01, "rounded tire area");
+            check(maxRadius < Math.hypot(length/2, width/2), "no sharp corner");
+            // Samples need not hit the farthest point on the continuous arc.
+            check(maxRadius <= radiusBound+1e-6 &&
+                    radiusBound-maxRadius <= r*(1-Math.cos(Math.PI/(4*steps)))+1e-6, "shoulder radius bound");
+            checkClose(q[2*(n-1)]-q[0], -(length-2*r)*s/yHalf, 1e-6, "tire yaw sign");
+        }
+        for (int sign : new int[]{-1, 1}) {
+            VavGlRenderer.computeWheelPolyNdc(0, 0, Math.toRadians(sign*38), q);
+            VavGlRenderer.computeWheelPolyNdc(0, 0, Math.toRadians(sign*80), opposite);
+            check(Arrays.equals(q, opposite), "steering saturates at " + sign*38);
+            checkClose(q[2*(n-1)]-q[0], -(length-2*r)*Math.sin(Math.toRadians(sign*38))/yHalf,
+                    1e-6, "correct saturation angle");
+        }
+    }
+
+    // Lightweight declaration lint for the ES2 built-in types used by the renderer.
+    // Don't flatten scopes or mistake constructors/commas inside an initializer for declarations.
+    private static String redeclared(String glsl) {
+        String code = glsl.replaceAll("(?s)/\\*.*?\\*/|(?m)//[^\\n]*|(?m)^\\s*#[^\\n]*", " ");
+        Matcher words = Pattern.compile("[A-Za-z_]\\w*|\\S").matcher(code);
+        List<String> t = new ArrayList<String>();
+        while (words.find()) t.add(words.group());
+        ArrayDeque<Set<String>> scopes = new ArrayDeque<Set<String>>();
+        scopes.push(new HashSet<String>());
+        Pattern type = Pattern.compile("void|bool|int|float|[bi]?vec[234]|mat[234]|sampler(?:2D|Cube|ExternalOES)");
+        boolean parameters = false;
+        for (int i = 0; i < t.size(); ++i) {
+            String tok = t.get(i);
+            if (tok.equals("{")) {
+                if (!parameters) scopes.push(new HashSet<String>());
+                parameters = false;
+            } else if (tok.equals("}")) {
+                scopes.pop();
+            } else if (parameters && tok.equals(";")) {
+                scopes.pop(); // function prototype
+                parameters = false;
+            } else if (type.matcher(tok).matches() && i+1 < t.size() && t.get(i+1).matches("[A-Za-z_]\\w*")) {
+                int name = ++i;
+                if (i+1 < t.size() && t.get(i+1).equals("(")) {
+                    scopes.push(new HashSet<String>()); // parameters share the outermost function block
+                    parameters = true;
+                    continue;
+                }
+                while (true) {
+                    if (!scopes.peek().add(t.get(name))) return t.get(name);
+                    if (parameters) break;
+                    int depth = 0;
+                    while (++i < t.size()) {
+                        String op = t.get(i);
+                        if (op.equals("(") || op.equals("[")) depth++;
+                        else if (op.equals(")") || op.equals("]")) depth--;
+                        else if (depth == 0 && (op.equals(",") || op.equals(";"))) break;
+                    }
+                    if (i == t.size() || t.get(i).equals(";")) break;
+                    name = ++i;
+                }
+            }
+        }
+        if (scopes.size() != 1) throw new AssertionError("unbalanced shader scope");
+        return null;
+    }
+
+    private static void testShaderDeclarations() throws Exception {
+        check("sD2".equals(redeclared("void main(){ vec4 sD2; vec4 sD2; }")), "Mali S0022 reproducer");
+        check("b".equals(redeclared("void f(float b){ vec2 a=vec2(1.,2.), b; }")), "comma/parameter collision");
+        check(redeclared("void main(){ { float x; } { vec2 x; } }") == null, "sibling blocks are distinct");
+        Path root = Paths.get(HostTests.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+                .getParent().getParent(); // out/test_classes
+        String java = new String(Files.readAllBytes(root.resolve(
+                "vav-probe/src/dev/hkgvav/probe/VavGlRenderer.java")), StandardCharsets.UTF_8);
+        Matcher field = Pattern.compile("static final String ((?:VS|FS)_\\w+)\\s*=\\s*").matcher(java);
+        Pattern literal = Pattern.compile("\"([^\"\\r\\n]*)\"\\s*(?://[^\\n]*\\n\\s*)*(\\+|;)\\s*");
+        int checked = 0;
+        while (field.find()) {
+            Matcher part = literal.matcher(java);
+            int pos = field.end();
+            StringBuilder shader = new StringBuilder();
+            while (true) {
+                part.region(pos, java.length());
+                if (!part.lookingAt()) throw new AssertionError("Cannot read shader " + field.group(1));
+                shader.append(part.group(1).replace("\\n", "\n"));
+                pos = part.end();
+                if (part.group(2).equals(";")) break;
+            }
+            String symbol = redeclared(shader.toString());
+            check(symbol == null, field.group(1) + ": redeclared " + symbol);
+            checked++;
+        }
+        check(checked >= 12, "all renderer shaders found");
+        System.out.println("HostTests: checked " + checked + " GLSL shaders for redeclarations");
     }
 
     private static void testVavMeshAndToroidalGeometry() {

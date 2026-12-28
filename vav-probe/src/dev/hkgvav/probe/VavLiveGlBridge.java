@@ -1,8 +1,13 @@
 package dev.hkgvav.probe;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.DashPathEffect;
 import android.graphics.ImageFormat;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.Camera;
 import android.os.Handler;
@@ -48,6 +53,7 @@ public final class VavLiveGlBridge {
     private ProbeSession session;
     private WindowManager windowManager;
     private SurfaceView surfaceView;
+    private View floorButton;
     private int engineGen;
     private SurfaceTexture activeSurfaceTexture;
     private Camera activeCamera;
@@ -314,12 +320,25 @@ public final class VavLiveGlBridge {
             lp.gravity = Gravity.TOP | Gravity.LEFT;
             addOverlayWithFallback(wm, sv, lp, sess);
 
+            View button = !stopped && VavGlRenderer.supportsFloorView(cfg.vehicleProfile)
+                    ? addFloorButtonOnMain(ctx, wm, sess, ovX + ovW, ovY, lp.type) : null;
+            boolean publish;
             synchronized (lock) {
-                this.windowManager = wm;
-                this.surfaceView = sv;
+                publish = !stopped && session == sess && engineGen == myGen;
+                if (publish) {
+                    this.windowManager = wm;
+                    this.surfaceView = sv;
+                    this.floorButton = button;
+                    this.attachedOverlayType = lp.type;
+                    this.overlayAttachedAtMs = SystemClock.uptimeMillis();
+                }
             }
-            this.attachedOverlayType = lp.type;
-            this.overlayAttachedAtMs = SystemClock.uptimeMillis();
+            if (!publish) {
+                // stop() raced addView, before either reference could be published.
+                removeViewOnMain(wm, button);
+                removeViewOnMain(wm, sv);
+                return;
+            }
             sess.addEvent("vav_overlay_added " + ovW + "x" + ovH + "@" + ovX + "," + ovY + " ty=" + lp.type);
         } catch (Throwable t) {
             sess.addEvent("vav_overlay_err: " + t);
@@ -327,6 +346,128 @@ public final class VavLiveGlBridge {
             if (cfg.autoFallback) {
                 triggerFallbackAsync(fallbackHandler, "vav_overlay_err");
             }
+        }
+    }
+
+    private View addFloorButtonOnMain(Context ctx, WindowManager wm, final ProbeSession sess,
+                                      int right, int top, int surfaceType) {
+        try {
+            final FloorIconButton button = new FloorIconButton(ctx, VavGlRenderer.isFloorViewEnabled());
+            button.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (stopped || fallbackInvoked || !sess.isActive()) return;
+                    // The running 30 fps preview reads the volatile flag on its next draw.
+                    boolean enabled = VavGlRenderer.toggleFloorView();
+                    button.setEnabledState(enabled);
+                    sess.addEvent(enabled ? "vav_floor_view=on" : "vav_floor_view=off");
+                }
+            });
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    FloorIconButton.SIZE, FloorIconButton.SIZE, right - FloorIconButton.SIZE - 14, top + 14, TYPE_FLOATING_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.LEFT;
+            int[] types = {TYPE_FLOATING_OVERLAY, TYPE_SPLIT_FLOATING_OVERLAY, surfaceType};
+            for (int i = 0; i < types.length; i++) {
+                if (i == 2 && (surfaceType == types[0] || surfaceType == types[1])) break;
+                lp.type = types[i];
+                try {
+                    wm.addView(button, lp);
+                    return button;
+                } catch (RuntimeException e) {
+                    sess.addEvent("vav_floor_button_ty" + lp.type + "_err: " + e);
+                }
+            }
+        } catch (Throwable t) {
+            sess.addEvent("vav_floor_button_err: " + t);
+        }
+        // The extra control is optional; keep an opaque, working VAV if it is unavailable.
+        VavGlRenderer.setFloorViewEnabled(false);
+        return null;
+    }
+
+    private static final class FloorIconButton extends View {
+        static final int SIZE = 64;
+        private final RectF tile = new RectF(1.5f, 1.5f, 62.5f, 62.5f);
+        private final RectF wheel = new RectF();
+        private final Path body = new Path();
+        private final Paint background = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ghost = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint tires = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint indicator = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final DashPathEffect dashes = new DashPathEffect(new float[]{4f, 3f}, 0f);
+        private boolean floorOn;
+
+        FloorIconButton(Context ctx, boolean enabled) {
+            super(ctx);
+            // KitKat's hardware canvas does not reliably honor path effects.
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+            border.setStyle(Paint.Style.STROKE);
+            outline.setStyle(Paint.Style.STROKE);
+            outline.setPathEffect(dashes);
+            indicator.setColor(0xAAFFFFFF);
+            // Clockwise from the nose centre: the replay uses the same dash origin.
+            body.moveTo(32f, 12f);
+            addCorner(37f, 18f, -90f);
+            addCorner(37f, 46f, 0f);
+            addCorner(27f, 46f, 90f);
+            addCorner(27f, 18f, 180f);
+            body.close();
+            setEnabledState(enabled);
+        }
+
+        private void addCorner(float cx, float cy, float start) {
+            body.arcTo(new RectF(cx - 6f, cy - 6f, cx + 6f, cy + 6f), start, 90f);
+        }
+
+        void setEnabledState(boolean enabled) {
+            floorOn = enabled;
+            background.setColor(enabled ? 0xD90EA5E9 : 0xCC0E121A);
+            border.setColor(enabled ? 0xFF38BDF8 : 0x8094A3B8);
+            border.setStrokeWidth(enabled ? 2f : 1.5f);
+            ghost.setColor(enabled ? 0x28FFFFFF : 0x38E2E8F0);
+            int ink = enabled ? 0xFFFFFFFF : 0xFFE2E8F0;
+            tires.setColor(ink);
+            outline.setColor(ink);
+            outline.setStrokeWidth(enabled ? 2f : 1.8f);
+            grid.setColor(enabled ? 0xCCFFFFFF : 0x6694A3B8);
+            grid.setStrokeWidth(enabled ? 1.5f : 1f);
+            setContentDescription(enabled ? "바닥뷰 ON" : "바닥뷰");
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int save = canvas.save();
+            float scale = Math.min(getWidth(), getHeight()) / (float) SIZE;
+            canvas.translate((getWidth() - SIZE * scale) / 2f, (getHeight() - SIZE * scale) / 2f);
+            canvas.scale(scale, scale);
+            canvas.drawRoundRect(tile, 14f, 14f, background);
+            canvas.drawRoundRect(tile, 14f, 14f, border);
+            canvas.drawPath(body, ghost);
+            for (int y = 25; y <= 39; y += 7) canvas.drawLine(24f, y, 40f, y, grid);
+            canvas.drawPath(body, outline);
+            for (int x = 13; x <= 45; x += 32) {
+                for (int y = 15; y <= 37; y += 22) {
+                    wheel.set(x, y, x + 6, y + 12);
+                    canvas.drawRoundRect(wheel, 2.5f, 2.5f, tires);
+                }
+            }
+            if (floorOn) {
+                canvas.drawCircle(32f, 18f, 2.5f, indicator);
+                canvas.drawCircle(32f, 18f, 1.25f, tires);
+            }
+            canvas.restoreToCount(save);
+        }
+    }
+
+    private static void removeViewOnMain(WindowManager wm, View view) {
+        if (wm == null || view == null) return;
+        try { wm.removeViewImmediate(view); } catch (Throwable ignored) {
+            try { wm.removeView(view); } catch (Throwable ignored2) {}
         }
     }
 
@@ -727,6 +868,7 @@ public final class VavLiveGlBridge {
     public void stop() {
         final WindowManager wm;
         final SurfaceView sv;
+        final View button;
         final ProbeSession sess;
         final SurfaceTexture st;
         final Camera cam;
@@ -738,6 +880,8 @@ public final class VavLiveGlBridge {
             windowManager = null;
             sv = surfaceView;
             surfaceView = null;
+            button = floorButton;
+            floorButton = null;
             myGen = engineGen;
             st = activeSurfaceTexture;
             activeSurfaceTexture = null;
@@ -762,12 +906,13 @@ public final class VavLiveGlBridge {
 
         // Hide view immediately (<16 ms); SurfaceView surfaceDestroyed detaches ONLY windowSurface
         // while keeping SurfaceTexture + EGLContext intact until Camera(0) closes cleanly (174353 invariant).
-        if (sv != null) {
+        if (sv != null || button != null) {
             Runnable hideTask = new Runnable() {
                 @Override
                 public void run() {
+                    removeViewOnMain(wm, button);
                     try {
-                        sv.setVisibility(View.INVISIBLE);
+                        if (sv != null) sv.setVisibility(View.INVISIBLE);
                     } catch (Throwable ignored) {}
                 }
             };
@@ -802,11 +947,7 @@ public final class VavLiveGlBridge {
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {
-                                try {
-                                    wm.removeViewImmediate(sv);
-                                } catch (Throwable ignored) {
-                                    try { wm.removeView(sv); } catch (Throwable ignored2) {}
-                                }
+                                removeViewOnMain(wm, sv);
                             }
                         });
                     }

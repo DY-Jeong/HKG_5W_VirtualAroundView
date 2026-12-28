@@ -109,6 +109,7 @@ public final class CanSignals implements HscanFramer.RecordListener {
 
     @Override
     public synchronized void onRecord(int fn, byte[] buf, int off, int len, long tMs) {
+        if (profile.isFailClosed()) return;
         fn &= 0xFF;
         fnCounts[fn]++;
         if (buf == null || off < 0 || len <= 0 || off + len > buf.length) {

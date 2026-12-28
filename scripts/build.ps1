@@ -64,19 +64,50 @@ foreach ($cand in $SdkCandidates) {
             Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
     }
 }
+$Tools = Join-Path $PSScriptRoot "..\..\eq_probe\.build-tools"
+$Bt = Join-Path $Tools "bt28\android-9"
+$D8Args = @()
+$SignerArgs = @()
+if (Test-Path "$Tools\p19\android-4.4.2\android.jar") {
+    $AndroidJar = (Resolve-Path "$Tools\p19\android-4.4.2\android.jar").Path
+}
+if (Test-Path "$Tools\r8.jar") {
+    $D8Bat = "java"
+    $D8Args = @("-cp", (Resolve-Path "$Tools\r8.jar").Path, "com.android.tools.r8.D8")
+}
+if (Test-Path "$Bt\aapt2.exe") { $Aapt2 = "$Bt\aapt2.exe" }
+if (Test-Path "$Bt\zipalign.exe") { $ZipAlign = "$Bt\zipalign.exe" }
+if (Test-Path "$Bt\dexdump.exe") { $DexDump = "$Bt\dexdump.exe" }
+if (Test-Path "$Bt\lib\apksigner.jar") {
+    $ApkSigner = "java"
+    $SignerArgs = @("-jar", (Resolve-Path "$Bt\lib\apksigner.jar").Path)
+}
+$JavacVersion = & cmd.exe /d /c 'javac -version 2>&1'
+if ($LASTEXITCODE -ne 0) { throw "Cannot query javac version" }
+$Java8 = @("--release", "8")
+if ($JavacVersion -match '^javac 1\.8\.') { $Java8 = @("-source", "8", "-target", "8") }
 if (!$AndroidJar -or !$D8Bat -or !$Aapt2 -or !$ZipAlign -or !$ApkSigner) {
     throw "Missing Android SDK build tools across candidates: $($SdkCandidates -join ', ')"
 }
 Write-Host "Using android.jar: $AndroidJar"
-Write-Host "Using d8.bat:      $D8Bat"
+Write-Host "Using D8:          $D8Bat $D8Args"
 Write-Host "Using aapt2:       $Aapt2"
 
 if (!(Test-Path $SdkDir)) {
     New-Item -ItemType Directory -Force -Path $SdkBase | Out-Null
-    $LocalSdkCopy = "G:\github\HKG_headunit_theme\.sdk\hmgapi-mod-sdk-$SdkVersion"
-    if (Test-Path $LocalSdkCopy) {
-        Write-Host "Copying local HMG-API SDK from $LocalSdkCopy ..."
-        Copy-Item -Recurse -Force $LocalSdkCopy $SdkDir
+    $Workspace = (Resolve-Path "$Root\..\..\..").Path
+    $SdkName = "hmgapi-mod-sdk-$SdkVersion"
+    $LocalSdkCopy = Get-ChildItem -LiteralPath $Workspace -Directory -Force -Recurse -Filter $SdkName |
+        Where-Object { Test-Path "$($_.FullName)\lib\hmgapi-runtime.jar" } | Select-Object -First 1
+    $TreeSdk = Join-Path $Workspace "HMG-API\out\sdk"
+    if ($LocalSdkCopy) {
+        $SdkDir = $LocalSdkCopy.FullName
+    } elseif ((Test-Path "$TreeSdk\VERSION") -and (Get-Content "$TreeSdk\VERSION").Trim() -eq $SdkVersion) {
+        $SdkDir = $TreeSdk
+    } elseif (!$PSBoundParameters.ContainsKey("SdkVersion") -and !(Test-Path $SdkZip) -and
+              (Test-Path "$TreeSdk\VERSION") -and (Get-Content "$TreeSdk\VERSION").Trim() -eq "1.1.0-rc.10") {
+        $SdkVersion = "1.1.0-rc.10"
+        $SdkDir = $TreeSdk
     } else {
         if (!(Test-Path $SdkZip)) {
             $url = "https://github.com/Open-HMG/HMG-API/releases/download/v$SdkVersion/hmgapi-mod-sdk-$SdkVersion.zip"
@@ -87,6 +118,7 @@ if (!(Test-Path $SdkDir)) {
     }
 }
 
+Write-Host "Using HMG SDK $SdkVersion at $SdkDir"
 $RuntimeJar = Join-Path $SdkDir "lib\hmgapi-runtime.jar"
 $StubsJar = Join-Path $SdkDir "lib\hmgapi-runtime-stubs.jar"
 $EngineJar = Join-Path $SdkDir "lib\hmgapi-engine.jar"
@@ -137,7 +169,7 @@ New-Item -ItemType Directory -Force -Path $PkgDir | Out-Null
 $StubFiles = @(Get-ChildItem -Recurse -Path (Join-Path $ModDir "stubs") -Filter "*.java" | Select-Object -ExpandProperty FullName)
 if ($StubFiles.Count -eq 0) { throw "No stub Java files found" }
 Write-Host "Compiling compile-only framework stubs..."
-& javac --release 8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$AndroidJar" -d $StubsClassesDir @StubFiles
+& javac @Java8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$AndroidJar" -d $StubsClassesDir @StubFiles
 if ($LASTEXITCODE -ne 0) { throw "Stub javac failed" }
 if (Test-Path $LocalStubsJar) { Remove-Item -Force $LocalStubsJar }
 & jar cf $LocalStubsJar -C $StubsClassesDir .
@@ -147,17 +179,17 @@ if ($LASTEXITCODE -ne 0 -or !(Test-Path $LocalStubsJar)) { throw "Failed to crea
 $JavaFiles = @(Get-ChildItem -Recurse -Path (Join-Path $ModDir "src") -Filter "*.java" | Select-Object -ExpandProperty FullName)
 if ($JavaFiles.Count -eq 0) { throw "No Java files found in vav-probe\src" }
 Write-Host "Compiling vav-probe Java sources..."
-& javac --release 8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$AndroidJar;$RuntimeJar;$StubsJar;$LocalStubsJar" -d $ClassesDir @JavaFiles
+& javac @Java8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$AndroidJar;$RuntimeJar;$StubsJar;$LocalStubsJar" -d $ClassesDir @JavaFiles
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 # 3) Compile DashboardModel (pure Java) + HostTests and run host unit tests
 $DashModelFile = Join-Path $ModDir "app\java\dev\hkgvav\dashboard\DashboardModel.java"
 Write-Host "Compiling DashboardModel + HostTests..."
-& javac --release 8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -d $DashModelClassesDir $DashModelFile
+& javac @Java8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -d $DashModelClassesDir $DashModelFile
 if ($LASTEXITCODE -ne 0) { throw "DashboardModel javac failed" }
 $TestFiles = @(Get-ChildItem -Recurse -Path $TestsDir -Filter "*.java" | Select-Object -ExpandProperty FullName)
 if ($TestFiles.Count -eq 0) { throw "No test Java files found in tests" }
-& javac --release 8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$ClassesDir;$DashModelClassesDir" -d $TestClassesDir @TestFiles
+& javac @Java8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$ClassesDir;$DashModelClassesDir" -d $TestClassesDir @TestFiles
 if ($LASTEXITCODE -ne 0) { throw "Test javac failed" }
 & java -cp "$TestClassesDir;$ClassesDir;$DashModelClassesDir" dev.hkgvav.probe.HostTests
 if ($LASTEXITCODE -ne 0) { throw "HostTests failed" }
@@ -170,7 +202,7 @@ if ($LASTEXITCODE -ne 0 -or !(Test-Path $ClassesJar)) { throw "Failed to create 
 $HooksJar = Join-Path $OutDir "hooks.jar"
 if (Test-Path $HooksJar) { Remove-Item -Force $HooksJar }
 Write-Host "Dexing with d8 (min-api 19)..."
-& $D8Bat --release --min-api 19 --lib $AndroidJar --classpath $RuntimeJar --classpath $StubsJar --classpath $LocalStubsJar --output $HooksJar $ClassesJar
+& $D8Bat @D8Args --release --min-api 19 --lib $AndroidJar --classpath $RuntimeJar --classpath $StubsJar --classpath $LocalStubsJar --output $HooksJar $ClassesJar
 if ($LASTEXITCODE -ne 0 -or !(Test-Path $HooksJar)) { throw "d8 failed" }
 
 # Verify compile-only RearCamera stub is NOT defined inside hooks.jar
@@ -212,7 +244,7 @@ if ($LASTEXITCODE -ne 0 -or !(Test-Path $AppBaseApk)) { throw "aapt2 link failed
 $AppJavaFiles = @()
 $AppJavaFiles += @(Get-ChildItem -Recurse -Path (Join-Path $AppSrcRoot "java") -Filter "*.java" | Select-Object -ExpandProperty FullName)
 $AppJavaFiles += @(Get-ChildItem -Recurse -Path $AppGenDir -Filter "*.java" | Select-Object -ExpandProperty FullName)
-& javac --release 8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$AndroidJar;$ClientJar" -d $AppClassesDir @AppJavaFiles
+& javac @Java8 -Xlint:-options -Xlint:-deprecation -encoding UTF-8 -cp "$AndroidJar;$ClientJar" -d $AppClassesDir @AppJavaFiles
 if ($LASTEXITCODE -ne 0) { throw "Dashboard app javac failed" }
 
 $pyUnpackClient = @'
@@ -231,7 +263,7 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to unpack hmgapi-client classes" }
 
 & jar cf $AppClassesJar -C $AppClassesDir .
 if ($LASTEXITCODE -ne 0 -or !(Test-Path $AppClassesJar)) { throw "Failed to create app_classes.jar" }
-& $D8Bat --release --min-api 19 --lib $AndroidJar --output $AppOutDir $AppClassesJar
+& $D8Bat @D8Args --release --min-api 19 --lib $AndroidJar --output $AppOutDir $AppClassesJar
 if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $AppOutDir "classes.dex"))) { throw "Dashboard app d8 failed" }
 
 $pyInjectDex = @'
@@ -248,10 +280,16 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to inject classes.dex into unsigned.apk
 if ($LASTEXITCODE -ne 0 -or !(Test-Path $AppAlignedApk)) { throw "zipalign failed" }
 
 if (Test-Path $AppApkOut) { Remove-Item -Force $AppApkOut }
-& $ApkSigner sign --ks $AppSigningKs --ks-pass pass:vavdashboard --min-sdk-version 9 --v2-signing-enabled false --v3-signing-enabled false --out $AppApkOut $AppAlignedApk
+$SigningOptions = @("--v2-signing-enabled", "false")
+if ((& $ApkSigner @SignerArgs sign --help) -match '--v3-signing-enabled') {
+    $SigningOptions += @("--v3-signing-enabled", "false")
+}
+& $ApkSigner @SignerArgs sign --ks $AppSigningKs --ks-pass pass:vavdashboard --min-sdk-version 19 @SigningOptions --out $AppApkOut $AppAlignedApk
 if ($LASTEXITCODE -ne 0 -or !(Test-Path $AppApkOut)) { throw "apksigner sign failed" }
 
-& $ApkSigner verify --min-sdk-version 19 --max-sdk-version 19 $AppApkOut
+& $ZipAlign -c 4 $AppApkOut
+if ($LASTEXITCODE -ne 0) { throw "Signed APK alignment check failed" }
+& $ApkSigner @SignerArgs verify --min-sdk-version 19 --max-sdk-version 19 $AppApkOut
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
 
 if ($DexDump) {
@@ -300,7 +338,7 @@ if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 
 # Create POSIX-slash zip
 $pyZip = @'
-import os, sys, zipfile
+import io, os, sys, zipfile
 src, dst = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
     entries = []
@@ -313,6 +351,18 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
     for rel, full in entries:
         assert '\\' not in rel and not rel.startswith('/'), f'bad zip entry: {rel}'
         zf.write(full, rel)
+with zipfile.ZipFile(dst) as zf:
+    if zf.testzip() or zf.namelist() != [rel for rel, _ in entries]:
+        sys.exit('Invalid module ZIP inventory or CRC')
+    for rel, full in entries:
+        with open(full, 'rb') as signed:
+            if signed.read() != zf.read(rel):
+                sys.exit('Archive differs from verified stage: ' + rel)
+    for name in ('hooks.jar', 'VavDashboard.apk'):
+        with zipfile.ZipFile(io.BytesIO(zf.read(name))) as artifact:
+            if artifact.read('classes.dex')[:8] != b'dex\n035\0':
+                sys.exit('Unexpected DEX version: ' + name)
+print('Verified: ZIP matches verified stage; both payloads contain DEX 035')
 print(f'Packaged {len(entries)} files -> {dst}')
 '@
 $pyZip | python - $StageDir $ZipOut

@@ -67,6 +67,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
     private volatile int height;
     private volatile int format;
     private volatile int lastReportedGear = -1;
+    private volatile int lastRearGearApi = -1;
     private final Context appContext;
     private final RearCamera camera;
 
@@ -188,10 +189,11 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
                 chmodWorldReadable(framesDir);
                 this.framesCsv = new BufferedOutputStream(new FileOutputStream(new File(sessionDir, "frames.csv")), 8192);
                 this.framesCsv.write("seq,t_ms,width,height,format,raw_len,saved_type,file_name\n".getBytes("US-ASCII"));
-                if (cfg.enableHscan) {
-                    this.hscanBin = new BufferedOutputStream(new FileOutputStream(new File(sessionDir, "hscan.bin")), 32768);
-                }
                 this.frameSlot = new byte[Math.max(FrameEncoder.expectedSize(this.width, this.height, this.format), 720 * 480 * 4)];
+            }
+
+            if (cfg.enableHscan) {
+                this.hscanBin = new BufferedOutputStream(new FileOutputStream(new File(sessionDir, "hscan.bin")), 32768);
             }
 
             this.telemetryCsv = new BufferedOutputStream(new FileOutputStream(new File(sessionDir, "telemetry.csv")), 16384);
@@ -228,7 +230,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
                 this.hscanBaseBad = sharedHscan.framer().badPackets();
                 this.hscanBaseResyncs = sharedHscan.framer().resyncs();
                 this.hscanBaseRecords = sharedHscan.framer().records();
-                if (!this.liveMode) {
+                if (this.hscanBin != null) {
                     this.hscan.setRawTap(this);
                 }
                 this.hscan.setRecordListener(this.signals);
@@ -240,7 +242,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
                 this.hscanBaseBad = 0L;
                 this.hscanBaseResyncs = 0L;
                 this.hscanBaseRecords = 0L;
-                if (!this.liveMode) {
+                if (this.hscanBin != null) {
                     this.hscan.setRawTap(this);
                 }
                 this.hscan.start();
@@ -456,6 +458,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
     }
 
     public String hudLine() {
+        if (cfg.vehicleProfile.isFailClosed()) return cfg.vehicleProfile.statusTag();
         signals.snapshotInto(hudSnap);
         CanSignals.Snapshot s = hudSnap;
         synchronized (hudSb) {
@@ -466,7 +469,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
                     if (rSt == RecordingPolicy.REC_STATE_RECORDING) hudSb.append("REC | ");
                     else if (rSt == RecordingPolicy.REC_STATE_SAVING) hudSb.append("SAVE | ");
                     else if (rSt == RecordingPolicy.REC_STATE_SAVED) hudSb.append("USB.. | ");
-                    hudSb.append("VAV 0.5.19 | A:");
+                    hudSb.append("VAV 0.5.20 | A:");
                     appendFixed(hudSb, perf.liveArrFps(), 0);
                     hudSb.append(" R:");
                     appendFixed(hudSb, perf.liveRenFps(), 0);
@@ -474,7 +477,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
                          .append(" | CAN UNSUPPORTED (WHL ERR)");
                     return hudSb.toString();
                 }
-                hudSb.append("VAV 0.5.19 ").append(shortModeTag())
+                hudSb.append("VAV 0.5.20 ").append(shortModeTag())
                      .append(" | RX:").append(rxFrames)
                      .append(" SAVE:").append(savedFrames)
                      .append(" | CAN UNSUPPORTED (WHL ERR)");
@@ -488,7 +491,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
                 if (rSt == RecordingPolicy.REC_STATE_RECORDING) hudSb.append("REC | ");
                 else if (rSt == RecordingPolicy.REC_STATE_SAVING) hudSb.append("SAVE | ");
                 else if (rSt == RecordingPolicy.REC_STATE_SAVED) hudSb.append("USB.. | ");
-                hudSb.append("VAV 0.5.19 | A:");
+                hudSb.append("VAV 0.5.20 | A:");
                 appendFixed(hudSb, perf.liveArrFps(), 0);
                 hudSb.append(" R:");
                 appendFixed(hudSb, perf.liveRenFps(), 0);
@@ -508,7 +511,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
                 }
                 return hudSb.toString();
             }
-            hudSb.append("VAV 0.5.19 ").append(shortModeTag())
+            hudSb.append("VAV 0.5.20 ").append(shortModeTag())
                  .append(" | RX:").append(rxFrames)
                  .append(" SAVE:").append(savedFrames)
                  .append(" | G:");
@@ -750,15 +753,41 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
             }
             addEvent("can_profile_switched=" + effProf.id + (effProf.isOverride ? "(override)" : ""));
         }
+        int rearGear = -1;
+        if (fn == CanSignals.FN_VCU1) {
+            try {
+                rearGear = RearCamera.getGearStatus();
+                if (rearGear >= 0) {
+                    lastRearGearApi = rearGear;
+                }
+            } catch (Throwable ignored) {
+            }
+        } else if (cfg.vehicleProfile.isProvisional() && lastRearGearApi < 0) {
+            try {
+                int rg = RearCamera.getGearStatus();
+                if (rg >= 0) {
+                    lastRearGearApi = rg;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        int savedGear = s.gear;
+        if (cfg.vehicleProfile.isProvisional() && s.gear <= 0 && lastRearGearApi == 1) {
+            // CN7NPE 6MT: TCU 0x5E gear byte is 0 while RearCamera.getGearStatus() == 1 in R.
+            // Apply on ALL records (including FN_WHL_SPD11) so OdometryTracker keeps latestGear=7
+            // and integrates reverse motion + draws Ackermann arcs + fuses world keyframes.
+            s.gear = 7;
+        }
         odometry.onTelemetry(fn, s, tMs);
+        if (liveMode && fn == CanSignals.FN_VCU1 && s.gear >= 0 && s.gear != lastReportedGear) {
+            lastReportedGear = s.gear;
+            SplitScreenGuard.onGearChanged(s.gear);
+        }
+        s.gear = savedGear;
         if (odometry.isCanIncompatible() && !canIncompatLogged) {
             canIncompatLogged = true;
             addEvent("can_incompatible invalid_whl=" + odometry.invalidWhlCount());
             RearCameraHooks.logBoot("CAN incompatible detected (WHL_SPD11 out of range); odometry frozen");
-        }
-        if (liveMode && fn == CanSignals.FN_VCU1 && s.gear >= 0 && s.gear != lastReportedGear) {
-            lastReportedGear = s.gear;
-            SplitScreenGuard.onGearChanged(s.gear);
         }
         if (!persistSession) {
             return;
@@ -767,13 +796,6 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
             return;
         }
         long dt = tMs - t0Ms;
-        int rearGear = -1;
-        if (fn == CanSignals.FN_VCU1) {
-            try {
-                rearGear = RearCamera.getGearStatus();
-            } catch (Throwable ignored) {
-            }
-        }
         int wireFn = (s.rawFn >= 0) ? s.rawFn : fn;
         synchronized (this) {
             if (telemetryCsv == null || stopped) return;
@@ -934,7 +956,7 @@ public final class ProbeSession implements HscanTelemetry.RawTap, CanSignals.Tel
         double rxFps = (rxFrames * 1000.0) / durMs;
 
         StringBuilder sb = new StringBuilder();
-        sb.append("=== HKG Virtual Around View v0.5.19 Report ===\n");
+        sb.append("=== HKG Virtual Around View v0.5.20 Report ===\n");
         sb.append("vehicle_profile=").append(cfg.vehicleProfile.id)
                 .append(" (").append(cfg.vehicleProfile.displayName).append(")")
                 .append(" cal_override=").append(cfg.vehicleProfile.isOverride ? "active" : "none")

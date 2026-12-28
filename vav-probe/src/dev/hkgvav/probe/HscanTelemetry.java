@@ -47,6 +47,7 @@ public final class HscanTelemetry implements Runnable {
         this.framer = new HscanFramer(new HscanFramer.RecordListener() {
             @Override
             public void onRecord(int fn, byte[] buf, int off, int len, long tMs) {
+                if (vehicleProfile.isFailClosed()) return;
                 int gear = vehicleProfile.decodeGear(fn & 0xFF, buf, off, len);
                 if (gear >= 0) {
                     int prev = lastWatcherGear;
@@ -97,6 +98,7 @@ public final class HscanTelemetry implements Runnable {
     }
 
     public synchronized void start() {
+        if (vehicleProfile.isFailClosed()) return;
         if (thread != null) return;
         stop = false;
         thread = new Thread(this, "vav-hscan");

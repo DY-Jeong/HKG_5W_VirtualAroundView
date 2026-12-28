@@ -194,6 +194,7 @@ public final class OdometryTracker {
     }
 
     public synchronized void onTelemetry(int fn, CanSignals.Snapshot snap, long tMs) {
+        if (vehicleProfile.isFailClosed()) return;
         if (snap == null) return;
         if (snap.gear >= 0) {
             latestGear = snap.gear;
@@ -251,7 +252,15 @@ public final class OdometryTracker {
         int stepSign;
         boolean uncertain = false;
         if (des == 0) {
-            stepSign = (vKph > 0.10) ? curSign : 0;
+            if (vehicleProfile.isProvisional()) {
+                // 6MT / provisional CAN guard: do not integrate with a guessed direction when
+                // gear is neither confirmed forward (5) nor reverse (7); mark uncertain so
+                // persistent mosaic fusion pauses until travel direction is known.
+                stepSign = 0;
+                uncertain = (vKph > 0.10);
+            } else {
+                stepSign = (vKph > 0.10) ? curSign : 0;
+            }
             pendingDes = 0;
             pendingLowSinceMs = -1L;
             pendingDecelSeen = false;

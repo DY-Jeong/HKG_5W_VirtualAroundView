@@ -1,5 +1,5 @@
 param(
-    [string]$SdkVersion = "1.1.0-rc.7"
+    [string]$SdkVersion = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,7 +8,11 @@ $Root = Split-Path -Parent $PSScriptRoot
 $BuildScript = Join-Path $PSScriptRoot "build.ps1"
 
 Write-Host "=== Running build.ps1 ==="
-& powershell -ExecutionPolicy Bypass -File $BuildScript -SdkVersion $SdkVersion
+if ($SdkVersion) {
+    & powershell -ExecutionPolicy Bypass -File $BuildScript -SdkVersion $SdkVersion
+} else {
+    & powershell -ExecutionPolicy Bypass -File $BuildScript
+}
 if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed" }
 
 $ModDir = Join-Path $Root "vav-probe"
@@ -17,7 +21,13 @@ $Id = $ModMeta.id
 $Ver = $ModMeta.version
 
 $PkgZip = Join-Path $Root "out\packages\$Id-$Ver.zip"
-$SdkDir = Join-Path $Root ".sdk\hmgapi-mod-sdk-$SdkVersion"
+$SdkDir = if ($SdkVersion) { Join-Path $Root ".sdk\hmgapi-mod-sdk-$SdkVersion" } else { Join-Path $Root ".sdk\hmgapi-mod-sdk-1.1.0-rc.7" }
+if (!(Test-Path (Join-Path $SdkDir "lib\hmgapi-engine.jar"))) {
+    $WsSdk = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Root))) "HMG-API\out\sdk"
+    if (Test-Path (Join-Path $WsSdk "lib\hmgapi-engine.jar")) {
+        $SdkDir = $WsSdk
+    }
+}
 $EngineJar = Join-Path $SdkDir "lib\hmgapi-engine.jar"
 $DistDir = Join-Path $Root "out\dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
@@ -28,6 +38,7 @@ $env:HMG_MOD_DIR = $ModDir
 $env:HMG_PKG_ZIP = $PkgZip
 $env:HMG_DIST_DIR = $DistDir
 $env:HMG_ENGINE_JAR = $EngineJar
+$env:PYTHONUTF8 = "1"
 
 $pyPkg = @'
 import json

@@ -12,6 +12,10 @@ build/
 *.hscan
 *.raw
 *.bin
+*.mp4
+*.7z
+captures/
+private/
 __pycache__/
 .vscode/
 .idea/

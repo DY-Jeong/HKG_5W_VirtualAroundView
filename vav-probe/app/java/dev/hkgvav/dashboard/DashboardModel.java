@@ -186,7 +186,7 @@ public final class DashboardModel {
         list.add(toggle("record_video", CAT_DISPLAY,
                 "후진 USB 영상 녹화 (.mp4)",
                 "R단 진입 시 좌측+어라운드뷰를 USB/VAV_PROBE에 녹화",
-                false));
+                true));
 
         list.add(segmented("overlay_layer", CAT_DISPLAY,
                 "오버레이 윈도우 레이어",
@@ -227,7 +227,7 @@ public final class DashboardModel {
         list.add(toggle("debug_logging", CAT_DIAGNOSTIC,
                 "USB 상세 진단 로그 저장",
                 "세션 CSV · report · dmesg · logcat을 USB에 동기화",
-                false));
+                true));
 
         list.add(segmented("preview_format", CAT_DIAGNOSTIC,
                 "카메라 픽셀 포맷",

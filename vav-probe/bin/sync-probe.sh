@@ -196,10 +196,11 @@ while true; do
                 chmod 644 "$sdir/gc_logcat.txt" 2>/dev/null
                 dmesg > "$sdir/dmesg.txt" 2>/dev/null
                 chmod 644 "$sdir/dmesg.txt" 2>/dev/null
-                copy_tree "$sdir" "$USB_DST/$sname"
-                echo "ok $(date)" > "$sdir/.synced" 2>/dev/null
-                DID_WRITE=1
-                DID_SESSION=1
+                if copy_tree "$sdir" "$USB_DST/$sname"; then
+                    echo "ok $(date)" > "$sdir/.synced" 2>/dev/null
+                    DID_WRITE=1
+                    DID_SESSION=1
+                fi
             fi
         done
 

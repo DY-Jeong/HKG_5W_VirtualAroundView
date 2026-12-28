@@ -83,6 +83,65 @@ public final class VehicleProfile {
             false
     );
 
+    // CN7NPE (2026 Avante N 6MT / tcc803x):
+    // - CAN: WHL_SPD11=0x6E, SAS11=0x53 confirmed on-vehicle (SAS vs RR-RL sign 289/289 agree);
+    //   6MT TCU 0x5E gear=0, reverse via RearCamera.getGearStatus()==1 (mapped to gear=7 in ProbeSession).
+    // - Option B: 261221 full-window parking-line straightness fit (-1.5..+3.5 m).
+    //   Rear-axle camera X = -1.030 m, steering ratio 13.2. With the default trims
+    //   (+2 pitch, -2 yaw), effective pitch/yaw are 25.7049 / -1.0000 degrees.
+    public static final VehicleProfile CN7NPE = new VehicleProfile(
+            "cn7npe",
+            "Hyundai Avante N (CN7NPE / tcc803x)",
+            0x6E,
+            0x53,
+            0x5E,
+            2,
+            1,
+            0,
+            -1,
+            -1,
+            -1,
+            -1,
+            2.720,
+            1.584,
+            1.579,
+            1.550,
+            1.070,
+            0.920,
+            2.040,
+            13.2,
+            378.2449f,
+            312.1740f,
+            0.0486f,
+            0.1185f,
+            635.5f,
+            391.82f,
+            23.7049f,
+            0.1500f,
+            1.0000f,
+            0.9137f,
+            -1.0300f,
+            320.0f,
+            635.0f,
+            28.0f,
+            false
+    );
+    public static final VehicleProfile UNKNOWN = blocked("unknown", "UNKNOWN", Double.NaN);
+
+    private static VehicleProfile blocked(String id, String label, double wheelbase) {
+        float n = Float.NaN;
+        return new VehicleProfile(id, label, -1,-1,-1,0,-1,-1,-1,-1,-1,-1,
+                wheelbase,n,n,n,n,n,n,n, n,n,n,n,n,n,n,n,n,n,n,n,n,n, false);
+    }
+
+    public final boolean canVerified, opticsVerified, hooksVerified;
+    public boolean isFailClosed() { return "unknown".equals(id); }
+    public boolean isProvisional() { return !isFailClosed() && (!canVerified || !opticsVerified || !hooksVerified); }
+    public String statusTag() {
+        if (isFailClosed()) return displayName + " [UNVERIFIED CAL/CAN]";
+        if (isProvisional()) return "CN7NPE [PROV CAL/CAN]";
+        return displayName;
+    }
     public final String id;
     public final String displayName;
     public final int fnWhlSpd11;
@@ -118,6 +177,11 @@ public final class VehicleProfile {
     public final float bumperVEdge;
     public final float bumperVArch;
     public final boolean isOverride;
+
+    String[] carDrawableNames() {
+        return "cn7npe".equals(id) ? new String[]{"cam_pdw_car_" + id, "cam_pdw_car"}
+                : new String[]{"cam_pdw_car"};
+    }
 
     private VehicleProfile(
             String id,
@@ -156,6 +220,10 @@ public final class VehicleProfile {
             float bumperVArch,
             boolean isOverride) {
         this.id = id;
+        // Only the two pre-existing profiles retain the trusted legacy paths,
+        // including calibration copies. An added profile cannot opt in by default.
+        this.canVerified = this.opticsVerified = this.hooksVerified =
+                "de22ev".equals(id) || "ikpe2".equals(id);
         this.displayName = displayName;
         this.fnWhlSpd11 = fnWhlSpd11;
         this.fnSas11 = fnSas11;
@@ -241,10 +309,35 @@ public final class VehicleProfile {
     public static VehicleProfile forDevice(String buildProduct, String boardPlatform) {
         String prod = (buildProduct == null) ? "" : buildProduct.trim().toLowerCase(Locale.US);
         String plat = (boardPlatform == null) ? "" : boardPlatform.trim().toLowerCase(Locale.US);
+        if (isCnMarker(prod)) {
+            return ("tcc803x".equals(plat) || (plat.isEmpty() && prod.contains("cn7npe")))
+                    ? CN7NPE : UNKNOWN;
+        }
         if (prod.startsWith("ikpe") || prod.contains("ikpe2") || plat.contains("tcc803")) {
             return IKPE2;
         }
+
         return NIRO_EV;
+    }
+
+    private static boolean isCnMarker(String s) {
+        return s.equals("cn7npe") || s.equals("wp_daudioplus_cn7npe_kr")
+                || s.equals("cn7ncs") || s.startsWith("cn7ncs.");
+    }
+
+    /** Onebin identity can differ from the base product. The board alone is not
+     * permission to hook a safety display. */
+    static VehicleProfile forRuntime(String board, String... products) {
+        VehicleProfile legacy = UNKNOWN;
+        for (String value : products) {
+            String s = value == null ? "" : value.trim().toLowerCase(Locale.US);
+            if (isCnMarker(s)) return forDevice(s, board);
+            if (s.startsWith("ikpe") || s.contains("ikpe2")) legacy = IKPE2;
+            if (s.contains("de22ev")) legacy = NIRO_EV;
+        }
+        // Keep the legacy Niro starting profile and its CAN auto-detection on
+        // the older platform; the ambiguity introduced here is on tcc803x.
+        return legacy == UNKNOWN && "tcc897x".equalsIgnoreCase(board) ? NIRO_EV : legacy;
     }
 
     public int decodeGear(int fn, byte[] buf, int off, int len) {

@@ -40,7 +40,9 @@ public final class SystemInspector {
     }
 
     public static VehicleProfile detectVehicleProfile() {
-        return VehicleProfile.forDevice(buildProduct(), boardPlatform());
+        return VehicleProfile.forRuntime(boardPlatform(), getProp("ro.product.vcrm.model"),
+                getProp("ro.product.vehicleinfo"), getProp("ro.build.swversion.display"),
+                getProp("ro.product.name"), getProp("ro.product.device"), buildProduct());
     }
 
     public static String boardPlatform() {
@@ -120,6 +122,9 @@ public final class SystemInspector {
     public static String collect(Context ctx, RearCamera cam) {
         StringBuilder sb = new StringBuilder();
         sb.append("=== Device & Firmware ===\n");
+        VehicleProfile profile = detectVehicleProfile();
+        sb.append("vehicle=").append(profile.statusTag()).append('\n');
+        if (profile.isFailClosed()) return sb.toString();
         sb.append("model=").append(Build.MODEL)
                 .append(" sdk=").append(Build.VERSION.SDK_INT)
                 .append(" board=").append(Build.BOARD)

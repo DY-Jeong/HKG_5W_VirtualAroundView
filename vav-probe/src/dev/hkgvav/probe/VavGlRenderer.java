@@ -43,6 +43,62 @@ public final class VavGlRenderer {
     public static final float VAV_X_MAX = VavMesh.VAV_X_MAX;
     public static final float VAV_Y_HALF = VavMesh.VAV_Y_HALF;
 
+    public static final float FLOOR_VIEW_CAR_ALPHA = 0.10f;
+    private static volatile boolean floorViewEnabled = false;
+    private static final double MAX_WHEEL_RAD = Math.toRadians(38.0);
+    static final double TIRE_WIDTH_M = 0.245;
+    static final double TIRE_LENGTH_M = 19.0 * 0.0254 + 2.0 * 0.245 * 0.35;
+    static final double TIRE_CORNER_R_M = 0.060;
+    static final int WHEEL_CORNER_STEPS = 4;
+    static final int WHEEL_VERTS = 4 * (WHEEL_CORNER_STEPS + 1);
+    static final int WHEEL_FLOATS = 2 * WHEEL_VERTS;
+    private static final double[] WHEEL_DX = new double[WHEEL_VERTS];
+    private static final double[] WHEEL_DY = new double[WHEEL_VERTS];
+    static {
+        // Vehicle +X is forward, +Y is left. Sweep CCW: rear-left, rear-right,
+        // front-right, front-left. Adjacent arc endpoints form each flat side.
+        double x = TIRE_LENGTH_M / 2 - TIRE_CORNER_R_M;
+        double y = TIRE_WIDTH_M / 2 - TIRE_CORNER_R_M;
+        int k = 0;
+        for (int corner = 0; corner < 4; corner++) {
+            double cx = corner < 2 ? -x : x;
+            double cy = corner == 0 || corner == 3 ? y : -y;
+            for (int step = 0; step <= WHEEL_CORNER_STEPS; step++, k++) {
+                double a = (corner + 1 + (double) step / WHEEL_CORNER_STEPS) * (Math.PI / 2);
+                WHEEL_DX[k] = cx + TIRE_CORNER_R_M * Math.cos(a);
+                WHEEL_DY[k] = cy + TIRE_CORNER_R_M * Math.sin(a);
+            }
+        }
+    }
+
+    public static boolean isFloorViewEnabled() { return floorViewEnabled; }
+    public static synchronized void setFloorViewEnabled(boolean enabled) { floorViewEnabled = enabled; }
+    public static synchronized boolean toggleFloorView() { return floorViewEnabled = !floorViewEnabled; }
+
+    static boolean supportsFloorView(VehicleProfile vp) {
+        return vp != null && VehicleProfile.CN7NPE.id.equals(vp.id);
+    }
+
+    static double floorBodyWidthM(VehicleProfile vp) {
+        return VehicleProfile.CN7NPE.id.equals(vp.id) ? 1.825 : vp.widthMirrorsM;
+    }
+
+    static void computeWheelPolyNdc(double cxM, double cyM, double steerRad, float[] out40) {
+        double a = Math.max(-MAX_WHEEL_RAD, Math.min(MAX_WHEEL_RAD, steerRad));
+        // On [-38°, 38°] the first omitted Taylor terms bound both errors
+        // below 3e-10. No trig calls or angle quantization in the draw path.
+        double aa = a * a;
+        double s = a * (1 + aa * (-1.0/6 + aa * (1.0/120 + aa * (-1.0/5040 + aa/362880))));
+        double c = 1 + aa * (-1.0/2 + aa * (1.0/24 + aa * (-1.0/720 + aa * (1.0/40320 - aa/3628800))));
+        for (int i = 0; i < WHEEL_VERTS; i++) {
+            double dx = WHEEL_DX[i], dy = WHEEL_DY[i];
+            double xv = cxM + c * dx - s * dy;
+            double yv = cyM + s * dx + c * dy;
+            out40[2*i] = (float) (-yv / VAV_Y_HALF);
+            out40[2*i+1] = (float) (2 * ((xv - VAV_X_MIN) / (VAV_X_MAX - VAV_X_MIN)) - 1);
+        }
+    }
+
     private static final int HUD_BMP_W = 740;
     private static final int HUD_BMP_H = 36;
     private static final int TITLE_BMP_W = 248;
@@ -55,7 +111,7 @@ public final class VavGlRenderer {
     private static final int POST_REVERSAL_SKIP_FRAMES = 2;
 
     private static final Object ASSET_LOCK = new Object();
-    private static boolean assetsReady;
+    private static String cachedCarProfileId, cachedCarPackage;
     private static Bitmap cachedCarBmp;
     private static Bitmap cachedShadowBmp;
     private static Bitmap cachedTitleBmp;
@@ -122,6 +178,7 @@ public final class VavGlRenderer {
             + "uniform samplerExternalOES sCam;\n"
             + "uniform vec4 uSteps;\n"      // stepXx, stepXy, stepYx, stepYy
             + "uniform float uPremulOut;\n"
+            + "uniform float uFootprintOnly;\n"
             + "varying vec2 vCamUv;\n"
             + "varying vec2 vMeta;\n"
             + "bool isRB(vec3 c) {\n"
@@ -138,6 +195,7 @@ public final class VavGlRenderer {
             + "}\n"
             + "void main() {\n"
             + "  if (vMeta.x < 0.02 || vMeta.y <= 0.0) discard;\n"
+            + "  if (uFootprintOnly > 0.5) { gl_FragColor = vec4(1.0); return; }\n"
             + "  vec4 c0 = texture2D(sCam, vCamUv);\n"
             + "  vec2 d1 = uSteps.xy + uSteps.zw;\n"
             + "  vec2 d2 = uSteps.xy - uSteps.zw;\n"
@@ -205,84 +263,75 @@ public final class VavGlRenderer {
     private static final String FS_VAV_BG =
             "precision mediump float;\n"
             + "uniform sampler2D sWorld;\n"
+            + "uniform sampler2D sFootprint;\n"
             + "varying vec2 vWorldUv;\n"
+            + "void bridge(vec4 lo, vec4 hi, inout vec3 sum, inout float weight) {\n"
+            + "  if (lo.a > 0.20 && hi.a > 0.20) {\n"
+            + "    float wt = min(lo.a, hi.a);\n"
+            + "    sum += 0.5 * (clamp(lo.rgb / lo.a, 0.0, 1.0) + clamp(hi.rgb / hi.a, 0.0, 1.0)) * wt;\n"
+            + "    weight += wt;\n"
+            + "  }\n"
+            + "}\n"
             + "void main() {\n"
             + "  vec4 wSample = texture2D(sWorld, vWorldUv);\n"
             + "  vec3 slate = vec3(0.078, 0.098, 0.133);\n"
             + "  vec3 floorCol = clamp(wSample.rgb / max(wSample.a, 0.035), 0.0, 1.0);\n"
             + "  float vis = smoothstep(0.03, 0.16, wSample.a);\n"
             + "  if (wSample.a < 0.22) {\n"
-            + "    float r1 = 10.0 / 1024.0;\n"
-            + "    vec4 sL = texture2D(sWorld, vWorldUv - vec2(r1, 0.0));\n"
-            + "    vec4 sR = texture2D(sWorld, vWorldUv + vec2(r1, 0.0));\n"
-            + "    vec4 sU = texture2D(sWorld, vWorldUv - vec2(0.0, r1));\n"
-            + "    vec4 sD = texture2D(sWorld, vWorldUv + vec2(0.0, r1));\n"
-            + "    float nearA = max(max(sL.a, sR.a), max(sU.a, sD.a));\n"
-            + "    if (nearA >= 0.15) {\n"
+            + "    if (texture2D(sFootprint, vWorldUv).r > 0.5) {\n"
             + "      vec3 fillC = vec3(0.0);\n"
             + "      float fillW = 0.0;\n"
-            + "      if (sL.a > 0.20 && sR.a > 0.20) {\n"
-            + "        float wt = min(sL.a, sR.a);\n"
-            + "        fillC += 0.5 * (clamp(sL.rgb / sL.a, 0.0, 1.0) + clamp(sR.rgb / sR.a, 0.0, 1.0)) * wt;\n"
-            + "        fillW += wt;\n"
-            + "      }\n"
-            + "      if (sU.a > 0.20 && sD.a > 0.20) {\n"
-            + "        float wt = min(sU.a, sD.a);\n"
-            + "        fillC += 0.5 * (clamp(sU.rgb / sU.a, 0.0, 1.0) + clamp(sD.rgb / sD.a, 0.0, 1.0)) * wt;\n"
-            + "        fillW += wt;\n"
-            + "      }\n"
+            + "      float r1 = 10.0 / 1024.0;\n"
+            + "      vec4 sL = texture2D(sWorld, vWorldUv - vec2(r1, 0.0));\n"
+            + "      vec4 sR = texture2D(sWorld, vWorldUv + vec2(r1, 0.0));\n"
+            + "      vec4 sU = texture2D(sWorld, vWorldUv - vec2(0.0, r1));\n"
+            + "      vec4 sD = texture2D(sWorld, vWorldUv + vec2(0.0, r1));\n"
+            + "      bridge(sL, sR, fillC, fillW);\n"
+            + "      bridge(sU, sD, fillC, fillW);\n"
             + "      float d1 = 7.5 / 1024.0;\n"
             + "      vec4 sA1 = texture2D(sWorld, vWorldUv - vec2(d1, d1));\n"
             + "      vec4 sB1 = texture2D(sWorld, vWorldUv + vec2(d1, d1));\n"
-            + "      if (sA1.a > 0.20 && sB1.a > 0.20) {\n"
-            + "        float wt = min(sA1.a, sB1.a);\n"
-            + "        fillC += 0.5 * (clamp(sA1.rgb / sA1.a, 0.0, 1.0) + clamp(sB1.rgb / sB1.a, 0.0, 1.0)) * wt;\n"
-            + "        fillW += wt;\n"
-            + "      }\n"
             + "      vec4 sA2 = texture2D(sWorld, vWorldUv - vec2(d1, -d1));\n"
             + "      vec4 sB2 = texture2D(sWorld, vWorldUv + vec2(d1, -d1));\n"
-            + "      if (sA2.a > 0.20 && sB2.a > 0.20) {\n"
-            + "        float wt = min(sA2.a, sB2.a);\n"
-            + "        fillC += 0.5 * (clamp(sA2.rgb / sA2.a, 0.0, 1.0) + clamp(sB2.rgb / sB2.a, 0.0, 1.0)) * wt;\n"
-            + "        fillW += wt;\n"
-            + "      }\n"
+            + "      bridge(sA1, sB1, fillC, fillW);\n"
+            + "      bridge(sA2, sB2, fillC, fillW);\n"
             + "      if (fillW < 0.01) {\n"
-            + "        float r2 = 18.0 / 1024.0;\n"
+            + "        float r2 = 20.0 / 1024.0;\n"
             + "        vec4 sL2 = texture2D(sWorld, vWorldUv - vec2(r2, 0.0));\n"
             + "        vec4 sR2 = texture2D(sWorld, vWorldUv + vec2(r2, 0.0));\n"
-            + "        if (sL2.a > 0.20 && sR2.a > 0.20) {\n"
-            + "          float wt = min(sL2.a, sR2.a);\n"
-            + "          fillC += 0.5 * (clamp(sL2.rgb / sL2.a, 0.0, 1.0) + clamp(sR2.rgb / sR2.a, 0.0, 1.0)) * wt;\n"
-            + "          fillW += wt;\n"
-            + "        }\n"
             + "        vec4 sU2 = texture2D(sWorld, vWorldUv - vec2(0.0, r2));\n"
             + "        vec4 sD2 = texture2D(sWorld, vWorldUv + vec2(0.0, r2));\n"
-            + "        if (sU2.a > 0.20 && sD2.a > 0.20) {\n"
-            + "          float wt = min(sU2.a, sD2.a);\n"
-            + "          fillC += 0.5 * (clamp(sU2.rgb / sU2.a, 0.0, 1.0) + clamp(sD2.rgb / sD2.a, 0.0, 1.0)) * wt;\n"
-            + "          fillW += wt;\n"
-            + "        }\n"
-            + "        float d2 = 13.5 / 1024.0;\n"
+            + "        float d2 = 14.5 / 1024.0;\n"
             + "        vec4 sC1 = texture2D(sWorld, vWorldUv - vec2(d2, d2));\n"
-            + "        vec4 sD1 = texture2D(sWorld, vWorldUv + vec2(d2, d2));\n"
-            + "        if (sC1.a > 0.20 && sD1.a > 0.20) {\n"
-            + "          float wt = min(sC1.a, sD1.a);\n"
-            + "          fillC += 0.5 * (clamp(sC1.rgb / sC1.a, 0.0, 1.0) + clamp(sD1.rgb / sD1.a, 0.0, 1.0)) * wt;\n"
-            + "          fillW += wt;\n"
-            + "        }\n"
+            + "        vec4 sE1 = texture2D(sWorld, vWorldUv + vec2(d2, d2));\n"
             + "        vec4 sC2 = texture2D(sWorld, vWorldUv - vec2(d2, -d2));\n"
-            + "        vec4 sD2 = texture2D(sWorld, vWorldUv + vec2(d2, -d2));\n"
-            + "        if (sC2.a > 0.20 && sD2.a > 0.20) {\n"
-            + "          float wt = min(sC2.a, sD2.a);\n"
-            + "          fillC += 0.5 * (clamp(sC2.rgb / sC2.a, 0.0, 1.0) + clamp(sD2.rgb / sD2.a, 0.0, 1.0)) * wt;\n"
-            + "          fillW += wt;\n"
-            + "        }\n"
+            + "        vec4 sE2 = texture2D(sWorld, vWorldUv + vec2(d2, -d2));\n"
+            + "        bridge(sL2, sR2, fillC, fillW);\n"
+            + "        bridge(sU2, sD2, fillC, fillW);\n"
+            + "        bridge(sC1, sE1, fillC, fillW);\n"
+            + "        bridge(sC2, sE2, fillC, fillW);\n"
+            + "      }\n"
+            + "      if (fillW < 0.01) {\n"
+            + "        float r3 = 36.0 / 1024.0;\n"
+            + "        float d3 = 25.5 / 1024.0;\n"
+            + "        vec4 sL3 = texture2D(sWorld, vWorldUv - vec2(r3, 0.0));\n"
+            + "        vec4 sR3 = texture2D(sWorld, vWorldUv + vec2(r3, 0.0));\n"
+            + "        vec4 sU3 = texture2D(sWorld, vWorldUv - vec2(0.0, r3));\n"
+            + "        vec4 sD3 = texture2D(sWorld, vWorldUv + vec2(0.0, r3));\n"
+            + "        vec4 sF1 = texture2D(sWorld, vWorldUv - vec2(d3, d3));\n"
+            + "        vec4 sG1 = texture2D(sWorld, vWorldUv + vec2(d3, d3));\n"
+            + "        vec4 sF2 = texture2D(sWorld, vWorldUv - vec2(d3, -d3));\n"
+            + "        vec4 sG2 = texture2D(sWorld, vWorldUv + vec2(d3, -d3));\n"
+            + "        bridge(sL3, sR3, fillC, fillW);\n"
+            + "        bridge(sU3, sD3, fillC, fillW);\n"
+            + "        bridge(sF1, sG1, fillC, fillW);\n"
+            + "        bridge(sF2, sG2, fillC, fillW);\n"
             + "      }\n"
             + "      if (fillW >= 0.01) {\n"
             + "        vec3 bridged = fillC / fillW;\n"
             + "        float origMix = smoothstep(0.03, 0.22, wSample.a);\n"
             + "        floorCol = mix(bridged, floorCol, origMix);\n"
-            + "        vis = max(vis, smoothstep(0.18, 0.45, fillW));\n"
+            + "        vis = max(vis, smoothstep(0.16, 0.38, fillW));\n"
             + "      }\n"
             + "    }\n"
             + "  }\n"
@@ -294,9 +343,11 @@ public final class VavGlRenderer {
             + "attribute vec2 aCamUv;\n"
             + "attribute float aAlpha;\n"
             + "uniform mat4 uTexMatrix;\n"
+            + "uniform vec4 uWorldUvBase;\n"  // wrapped base UV, cos/worldSize, sin/worldSize
             + "uniform float uCamX;\n"
             + "uniform vec2 uCamYawCS;\n"
             + "varying vec2 vCamUv;\n"
+            + "varying vec2 vWorldUv;\n"
             + "varying float vAlpha;\n"
             + "void main() {\n"
             + "  float xv = -3.8 + 0.5 * (aPos.y + 1.0) * 9.0;\n"
@@ -306,6 +357,8 @@ public final class VavGlRenderer {
             + "  float vy = uCamYawCS.y * rx + uCamYawCS.x * yv;\n"
             + "  float outX = -vy / 4.0;\n"
             + "  float outY = 2.0 * ((vx + 3.8) / 9.0) - 1.0;\n"
+            + "  vWorldUv = uWorldUvBase.xy + vec2(uWorldUvBase.z * vx - uWorldUvBase.w * vy,\n"
+            + "                                    uWorldUvBase.w * vx + uWorldUvBase.z * vy);\n"
             + "  gl_Position = vec4(outX, outY, 0.0, 1.0);\n"
             + "  vCamUv = (uTexMatrix * vec4(aCamUv, 0.0, 1.0)).xy;\n"
             + "  vAlpha = aAlpha;\n"
@@ -317,7 +370,10 @@ public final class VavGlRenderer {
             + "uniform samplerExternalOES sCam;\n"
             + "uniform vec4 uSteps;\n"
             + "uniform float uInpaint;\n"
+            + "uniform sampler2D sWorld;\n"
+            + "uniform sampler2D sFootprint;\n"
             + "varying vec2 vCamUv;\n"
+            + "varying vec2 vWorldUv;\n"
             + "varying float vAlpha;\n"
             + "bool isRB(vec3 c) {\n"
             + "  bool bl = (c.b > 0.30) && ((c.b - c.r) > 0.13) && ((c.b - c.g) > 0.08);\n"
@@ -331,8 +387,16 @@ public final class VavGlRenderer {
             + "  bool warmSat = (rg < 0.16) || ((rg < 0.22) && (gb > 0.26) && (rb > 0.42));\n"
             + "  return (c.r > 0.45) && (c.g > 0.34) && (gb > 0.20) && (rb > 0.26) && ((c.g - c.r) < 0.08) && warmSat;\n"
             + "}\n"
+            + "void donor(vec2 uv, inout vec3 allC, inout float allN, inout vec3 brightC, inout float brightN) {\n"
+            + "  vec3 c = texture2D(sCam, uv).rgb;\n"
+            + "  if (!isRB(c) && !isYL(c)) {\n"
+            + "    allC += c; allN += 1.0;\n"
+            + "    if (max(c.r, max(c.g, c.b)) >= 0.24) { brightC += c; brightN += 1.0; }\n"
+            + "  }\n"
+            + "}\n"
             + "void main() {\n"
             + "  if (vAlpha < 0.01) discard;\n"
+            + "  float displayAlpha = vAlpha;\n"
             + "  vec4 liveC = texture2D(sCam, vCamUv);\n"
             + "  vec2 d1 = uSteps.xy + uSteps.zw;\n"
             + "  vec2 d2 = uSteps.xy - uSteps.zw;\n"
@@ -368,19 +432,33 @@ public final class VavGlRenderer {
             + "    float cntA = 0.0;\n"
             + "    vec2 o1 = uSteps.xy * 2.5;\n"
             + "    vec2 o2 = uSteps.zw * 2.5;\n"
-            + "    vec3 n1 = texture2D(sCam, vCamUv - o1).rgb;\n"
-            + "    vec3 n2 = texture2D(sCam, vCamUv + o1).rgb;\n"
-            + "    vec3 n3 = texture2D(sCam, vCamUv - o2).rgb;\n"
-            + "    vec3 n4 = texture2D(sCam, vCamUv + o2).rgb;\n"
-            + "    if (!isRB(n1) && !isYL(n1)) { accA += n1; cntA += 1.0; if (max(n1.r, max(n1.g, n1.b)) >= 0.24) { accB += n1; cntB += 1.0; } }\n"
-            + "    if (!isRB(n2) && !isYL(n2)) { accA += n2; cntA += 1.0; if (max(n2.r, max(n2.g, n2.b)) >= 0.24) { accB += n2; cntB += 1.0; } }\n"
-            + "    if (!isRB(n3) && !isYL(n3)) { accA += n3; cntA += 1.0; if (max(n3.r, max(n3.g, n3.b)) >= 0.24) { accB += n3; cntB += 1.0; } }\n"
-            + "    if (!isRB(n4) && !isYL(n4)) { accA += n4; cntA += 1.0; if (max(n4.r, max(n4.g, n4.b)) >= 0.24) { accB += n4; cntB += 1.0; } }\n"
+            + "    donor(vCamUv - o1, accA, cntA, accB, cntB);\n"
+            + "    donor(vCamUv + o1, accA, cntA, accB, cntB);\n"
+            + "    donor(vCamUv - o2, accA, cntA, accB, cntB);\n"
+            + "    donor(vCamUv + o2, accA, cntA, accB, cntB);\n"
+            + "    if (cntA < 0.5) {\n"
+            + "      vec2 wideX = uSteps.xy * 4.8;\n"
+            + "      vec2 wideY = uSteps.zw * 4.8;\n"
+            + "      donor(vCamUv - wideX, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv + wideX, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv - wideY, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv + wideY, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv - wideX - wideY, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv - wideX + wideY, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv + wideX - wideY, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv + wideX + wideY, accA, cntA, accB, cntB);\n"
+            + "    }\n"
             + "    if (cntB >= 0.5) liveC.rgb = accB / cntB;\n"
             + "    else if (cntA >= 0.5) liveC.rgb = accA / cntA;\n"
             + "    else discard;\n"
+            // A live overlay normally fades onto floor. Where the guide removed that
+            // floor too, fade the donor like background floor, not onto empty slate.
+            + "    if (texture2D(sFootprint, vWorldUv).r > 0.5) {\n"
+            + "      float atlasVis = smoothstep(0.03, 0.16, texture2D(sWorld, vWorldUv).a);\n"
+            + "      displayAlpha = mix(max(vAlpha, smoothstep(0.03, 0.16, vAlpha)), vAlpha, atlasVis);\n"
+            + "    }\n"
             + "  }\n"
-            + "  gl_FragColor = vec4(liveC.rgb, vAlpha);\n"
+            + "  gl_FragColor = vec4(liveC.rgb, displayAlpha);\n"
             + "}\n";
 
     private static final String VS_SPRITE =
@@ -395,9 +473,11 @@ public final class VavGlRenderer {
     private static final String FS_SPRITE =
             "precision mediump float;\n"
             + "uniform sampler2D sTex;\n"
+            + "uniform float uAlpha;\n"
             + "varying vec2 vTex;\n"
             + "void main() {\n"
-            + "  gl_FragColor = texture2D(sTex, vTex);\n"
+            + "  vec4 c = texture2D(sTex, vTex);\n"
+            + "  gl_FragColor = vec4(c.rgb, c.a * uAlpha);\n"
             + "}\n";
 
     private static final String VS_COLOR =
@@ -459,6 +539,10 @@ public final class VavGlRenderer {
     private final float[] texMat = new float[16];
     private final OdometryTracker.Pose poseBuf = new OdometryTracker.Pose();
     private final float[] arcVerts = new float[22 * 4];
+    private final float[] wheelVerts = new float[WHEEL_FLOATS];
+    private final FloatBuffer wheelBuf = ByteBuffer.allocateDirect(WHEEL_FLOATS * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer();
+    private final FloatBuffer bodyOutlineBuf = makeFloatBuffer(new float[8]);
     private final float[] scaleBarVerts = new float[12];
     private final RectF hudBgRect = new RectF();
     private final float[] hudQuadVerts = new float[16];
@@ -493,16 +577,19 @@ public final class VavGlRenderer {
     private int liveAPos, liveATex, liveUMat, liveUCrop, liveUSCam;
 
     private int progFuse;
+    private int fuseUFootprintOnly;
     private int fuseAVeh, fuseACamUv, fuseAMeta, fuseUPoseBase, fuseUCamX, fuseUCamYawCS, fuseUWorldSize, fuseUTileOff, fuseUTexMat, fuseUDepthBias, fuseUSCam, fuseUSteps, fuseUPremulOut;
 
     private int progVavBg;
+    private int bgUSFootprint;
     private int bgAPos, bgATex, bgUPoseBase, bgUWorldSize, bgUSWorld;
 
     private int progWedge;
+    private int wdgUWorldUvBase, wdgUSWorld, wdgUSFootprint;
     private int wdgAPos, wdgACamUv, wdgAAlpha, wdgUTexMat, wdgUCamX, wdgUCamYawCS, wdgUSCam, wdgUSteps, wdgUInpaint;
 
     private int progSprite;
-    private int sprAPos, sprATex, sprUSTex;
+    private int sprAPos, sprATex, sprUSTex, sprUAlpha;
 
     private int progColor;
     private int colAPos, colUColor;
@@ -510,6 +597,7 @@ public final class VavGlRenderer {
     private int oesTexId;
     private int fboWorldId;
     private int texWorldId;
+    private int fboFootprintId, texFootprintId;
     private int rboWorldDepthId;
     private boolean hasWorldDepth;
     private int recFboId;
@@ -517,6 +605,7 @@ public final class VavGlRenderer {
     private int recFboW;
     private int recFboH;
     private int texCarId;
+    private String textureCarProfileId, textureCarPackage;
     private int texShadowId;
     private int texTitleId;
     private final int[] texHudIds = new int[2];
@@ -578,24 +667,37 @@ public final class VavGlRenderer {
         return cachedIsOemCar;
     }
 
-    static void ensureStaticAssets(Context ctx) {
+    static void ensureStaticAssets(Context ctx, VehicleProfile vp) {
         synchronized (ASSET_LOCK) {
-            if (assetsReady && cachedCarBmp != null && !cachedCarBmp.isRecycled()
+            String pkg = ctx == null ? "" : ctx.getPackageName();
+            if (vp.id.equals(cachedCarProfileId) && pkg.equals(cachedCarPackage)
+                    && cachedCarBmp != null && !cachedCarBmp.isRecycled()
                     && cachedShadowBmp != null && !cachedShadowBmp.isRecycled()
                     && cachedTitleBmp != null && !cachedTitleBmp.isRecycled()) {
                 return;
             }
-            Bitmap car = (ctx != null) ? loadOemCarBitmap(ctx) : null;
-            if (car != null) {
-                cachedIsOemCar = true;
-            } else {
-                car = buildProceduralCarBitmap();
-                cachedIsOemCar = false;
+            Bitmap car = null;
+            if (ctx != null) {
+                for (String name : vp.carDrawableNames()) {
+                    car = loadOemCarBitmap(ctx, name);
+                    if (car != null) {
+                        RearCameraHooks.logBoot("VavGlRenderer car drawable=" + pkg + ":drawable/" + name);
+                        break;
+                    }
+                }
             }
+            cachedIsOemCar = car != null;
+            if (car == null) {
+                car = buildProceduralCarBitmap();
+                RearCameraHooks.logBoot("VavGlRenderer car=procedural profile=" + vp.id);
+            }
+            if (cachedCarBmp != null) cachedCarBmp.recycle();
+            if (cachedShadowBmp != null) cachedShadowBmp.recycle();
             cachedCarBmp = car;
             cachedShadowBmp = buildShadowBitmap(car);
-            cachedTitleBmp = buildTitleBadgeBitmap();
-            assetsReady = true;
+            if (cachedTitleBmp == null || cachedTitleBmp.isRecycled()) cachedTitleBmp = buildTitleBadgeBitmap();
+            cachedCarProfileId = vp.id;
+            cachedCarPackage = pkg;
         }
     }
 
@@ -691,6 +793,7 @@ public final class VavGlRenderer {
         this.oesTexId = 0;
         this.fboWorldId = 0;
         this.texWorldId = 0;
+        this.fboFootprintId = this.texFootprintId = 0;
         this.rboWorldDepthId = 0;
         this.hasWorldDepth = false;
         this.recFboId = 0;
@@ -783,6 +886,11 @@ public final class VavGlRenderer {
                 ndcLeft,  ndcFront, 0f, 0f,
                 ndcRight, ndcFront, 1f, 0f
         };
+        float ndcBodyLeft = -(float) (floorBodyWidthM(vp) * 0.5) / VAV_Y_HALF;
+        float ndcBodyRight = -ndcBodyLeft;
+        bodyOutlineBuf.position(0);
+        bodyOutlineBuf.put(ndcBodyLeft).put(ndcRear).put(ndcBodyRight).put(ndcRear)
+                .put(ndcBodyRight).put(ndcFront).put(ndcBodyLeft).put(ndcFront).position(0);
         float sxOff = 0.030f;
         float syOff = -0.025f;
         float[] sh = new float[] {
@@ -822,10 +930,14 @@ public final class VavGlRenderer {
 
         compilePrograms();
         createWorldFbo();
-        createCarAndBadgeTextures(effectiveCtx, sess);
+        ensureCarTextures(effectiveCtx, initVp);
+        createBadgeTextures(sess);
     }
 
     public SurfaceTexture createSessionSurfaceTextureOnGlThread(Handler cbHandler, boolean reusedGl) {
+        if (reusedGl && session != null) {
+            ensureCarTextures(ctx, session.config().vehicleProfile);
+        }
         if (oesTexId != 0) {
             GLES20.glDeleteTextures(1, new int[]{ oesTexId }, 0);
             oesTexId = 0;
@@ -1015,9 +1127,9 @@ public final class VavGlRenderer {
                     if (hasWorldDepth) {
                         GLES20.glDepthMask(true);
                         GLES20.glClearDepthf(1.0f);
-                        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+                        clearWorldAndFootprint(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
                     } else {
-                        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+                        clearWorldAndFootprint(GLES20.GL_COLOR_BUFFER_BIT);
                     }
                     GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
                     lastMinCx = Integer.MIN_VALUE;
@@ -1193,6 +1305,14 @@ public final class VavGlRenderer {
         return (float) (v - Math.floor(v / WORLD_SIZE_M) * WORLD_SIZE_M);
     }
 
+    // Both atlases must forget exactly the same toroidal cells on reuse/reset.
+    private void clearWorldAndFootprint(int clearBits) {
+        GLES20.glClear(clearBits);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboFootprintId);
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboWorldId);
+    }
+
     private void updateWorldFbo(OdometryTracker.Pose pose) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboWorldId);
         GLES20.glViewport(0, 0, FBO_SIZE, FBO_SIZE);
@@ -1219,32 +1339,32 @@ public final class VavGlRenderer {
                 || Math.abs(minCy - lastMinCy) >= 32) {
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
             GLES20.glClearColor(0f, 0f, 0f, 0f);
-            GLES20.glClear(clearBits);
+            clearWorldAndFootprint(clearBits);
         } else {
             GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
             GLES20.glClearColor(0f, 0f, 0f, 0f);
             if (maxCx > lastMaxCx) {
                 for (int cx = Math.max(lastMaxCx + 1, minCx); cx <= maxCx; cx++) {
                     GLES20.glScissor((cx & 63) * CELL_PX, 0, CELL_PX, FBO_SIZE);
-                    GLES20.glClear(clearBits);
+                    clearWorldAndFootprint(clearBits);
                 }
             }
             if (minCx < lastMinCx) {
                 for (int cx = minCx; cx <= Math.min(lastMinCx - 1, maxCx); cx++) {
                     GLES20.glScissor((cx & 63) * CELL_PX, 0, CELL_PX, FBO_SIZE);
-                    GLES20.glClear(clearBits);
+                    clearWorldAndFootprint(clearBits);
                 }
             }
             if (maxCy > lastMaxCy) {
                 for (int cy = Math.max(lastMaxCy + 1, minCy); cy <= maxCy; cy++) {
                     GLES20.glScissor(0, (cy & 63) * CELL_PX, FBO_SIZE, CELL_PX);
-                    GLES20.glClear(clearBits);
+                    clearWorldAndFootprint(clearBits);
                 }
             }
             if (minCy < lastMinCy) {
                 for (int cy = minCy; cy <= Math.min(lastMinCy - 1, maxCy); cy++) {
                     GLES20.glScissor(0, (cy & 63) * CELL_PX, FBO_SIZE, CELL_PX);
-                    GLES20.glClear(clearBits);
+                    clearWorldAndFootprint(clearBits);
                 }
             }
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
@@ -1301,6 +1421,7 @@ public final class VavGlRenderer {
         GLES20.glUniform1f(fuseUWorldSize, WORLD_SIZE_M);
         GLES20.glUniform1f(fuseUDepthBias, depthBias);
         GLES20.glUniform1f(fuseUPremulOut, useDstOver ? 1.0f : 0.0f);
+        GLES20.glUniform1f(fuseUFootprintOnly, 0.0f);
 
         float dxN = 5.6f / 720.0f;
         float dyN = 3.0f / 240.0f;
@@ -1323,6 +1444,18 @@ public final class VavGlRenderer {
         int tx1 = (int) Math.floor(maxWx / WORLD_SIZE_M);
         int ty0 = (int) Math.floor(minWy / WORLD_SIZE_M);
         int ty1 = (int) Math.floor(maxWy / WORLD_SIZE_M);
+        drawFuseTiles(tx0, tx1, ty0, ty1);
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        // Union of actually projected, bumper-clipped triangles, independent of PGS.
+        // A pair of valid taps alone cannot distinguish a hole from a concave edge.
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboFootprintId);
+        GLES20.glUniform1f(fuseUFootprintOnly, 1.0f);
+        drawFuseTiles(tx0, tx1, ty0, ty1);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboWorldId);
+    }
+
+    private void drawFuseTiles(int tx0, int tx1, int ty0, int ty1) {
         fuseIdxBuf.position(0);
         for (int tx = tx0; tx <= tx1; tx++) {
             for (int ty = ty0; ty <= ty1; ty++) {
@@ -1330,10 +1463,6 @@ public final class VavGlRenderer {
                 GLES20.glDrawElements(GLES20.GL_TRIANGLES, mesh.fuse.indexCount, GLES20.GL_UNSIGNED_SHORT, fuseIdxBuf);
             }
         }
-        if (hasWorldDepth) {
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST);
-        }
-        GLES20.glDisable(GLES20.GL_BLEND);
     }
 
     private void renderSplitDisplay(OdometryTracker.Pose pose, boolean didFuse,
@@ -1391,6 +1520,10 @@ public final class VavGlRenderer {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texWorldId);
         GLES20.glUniform1i(bgUSWorld, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFootprintId);
+        GLES20.glUniform1i(bgUSFootprint, 1);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glUniform4f(bgUPoseBase,
                 wrapCoord(pose.x), wrapCoord(pose.y),
                 (float) Math.cos(pose.psi), (float) Math.sin(pose.psi));
@@ -1411,9 +1544,20 @@ public final class VavGlRenderer {
         // 3) Dynamic Ackermann wheel-path arcs
         drawAckermannArcs(pose);
 
-        // 4) Soft car shadow + OEM Niro EV top-down sprite
-        drawSpriteQuad(texShadowId, shadowQuadBuf);
-        drawSpriteQuad(texCarId, spriteQuadBuf);
+        // 4) Keep the mosaic untouched. Only change the vehicle layers.
+        if (floorViewEnabled && supportsFloorView(uploadedCarProfile)) {
+            drawFloorWheels(pose, uploadedCarProfile);
+            drawSpriteQuad(texCarId, spriteQuadBuf, FLOOR_VIEW_CAR_ALPHA);
+            GLES20.glUseProgram(progColor);
+            GLES20.glEnableVertexAttribArray(colAPos);
+            GLES20.glVertexAttribPointer(colAPos, 2, GLES20.GL_FLOAT, false, 0, bodyOutlineBuf);
+            GLES20.glUniform4f(colUColor, 0.82f, 0.90f, 0.98f, 0.45f);
+            GLES20.glLineWidth(1f);
+            GLES20.glDrawArrays(GLES20.GL_LINE_LOOP, 0, 4);
+        } else {
+            drawSpriteQuad(texShadowId, shadowQuadBuf, 1.0f);
+            drawSpriteQuad(texCarId, spriteQuadBuf, 1.0f);
+        }
 
         // 5) Bottom-right 1.0 m scale bar + optional title pill
         drawScaleBar(vavW, outH);
@@ -1456,6 +1600,17 @@ public final class VavGlRenderer {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
         GLES20.glUniform1i(wdgUSCam, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFootprintId);
+        GLES20.glUniform1i(wdgUSFootprint, 1);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texWorldId);
+        GLES20.glUniform1i(wdgUSWorld, 2);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        double psi = pose == null ? 0.0 : pose.psi;
+        GLES20.glUniform4f(wdgUWorldUvBase, pose == null ? 0f : wrapCoord(pose.x) / WORLD_SIZE_M,
+                pose == null ? 0f : wrapCoord(pose.y) / WORLD_SIZE_M,
+                (float) Math.cos(psi) / WORLD_SIZE_M, (float) Math.sin(psi) / WORLD_SIZE_M);
         GLES20.glUniformMatrix4fv(wdgUTexMat, 1, false, texMat, 0);
         float camX = (mesh != null && mesh.vehicleProfile != null) ? mesh.vehicleProfile.camX : VavCalibration.CAM_X;
         GLES20.glUniform1f(wdgUCamX, camX);
@@ -1466,7 +1621,7 @@ public final class VavGlRenderer {
         GLES20.glUniform4f(wdgUSteps,
                 texMat[0] * dxN, texMat[1] * dxN,
                 texMat[4] * dyN, texMat[5] * dyN);
-        GLES20.glUniform1f(wdgUInpaint, (pose != null && pose.cumDistM < 0.30) ? 1.0f : 0.0f);
+        GLES20.glUniform1f(wdgUInpaint, (pose == null || pose.cumDistM < 1.60) ? 1.0f : 0.0f);
 
         int stride = VavMesh.WEDGE_FLOATS_PER_VERT * 4;
         wedgeVertBuf.position(0);
@@ -1484,10 +1639,15 @@ public final class VavGlRenderer {
     }
 
     private void drawSpriteQuad(int texId, FloatBuffer buf) {
+        drawSpriteQuad(texId, buf, 1.0f);
+    }
+
+    private void drawSpriteQuad(int texId, FloatBuffer buf, float alpha) {
         GLES20.glUseProgram(progSprite);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId);
         GLES20.glUniform1i(sprUSTex, 0);
+        GLES20.glUniform1f(sprUAlpha, alpha);
 
         buf.position(0);
         GLES20.glEnableVertexAttribArray(sprAPos);
@@ -1496,6 +1656,28 @@ public final class VavGlRenderer {
         GLES20.glEnableVertexAttribArray(sprATex);
         GLES20.glVertexAttribPointer(sprATex, 2, GLES20.GL_FLOAT, false, 16, buf);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    private void drawFloorWheels(OdometryTracker.Pose pose, VehicleProfile vp) {
+        OdometryTracker odom = odometry;
+        double ratio = odom != null ? odom.steerRatio() : vp.defaultSteerRatio;
+        double offset = odom != null ? odom.sasOffsetDeg() : 0.0;
+        double steer = Math.toRadians((pose.sasDeg - offset) / ratio);
+        GLES20.glUseProgram(progColor);
+        GLES20.glEnableVertexAttribArray(colAPos);
+        GLES20.glLineWidth(2f);
+        for (int i = 0; i < 4; i++) {
+            boolean front = i >= 2;
+            double halfTrack = (front ? vp.trackM : vp.rearTrackM) * 0.5;
+            computeWheelPolyNdc(front ? vp.wheelbaseM : 0, (i & 1) == 0 ? halfTrack : -halfTrack,
+                    front ? steer : 0, wheelVerts);
+            wheelBuf.put(wheelVerts).position(0);
+            GLES20.glVertexAttribPointer(colAPos, 2, GLES20.GL_FLOAT, false, 0, wheelBuf);
+            GLES20.glUniform4f(colUColor, 0.10f, 0.12f, 0.15f, 0.96f);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_FAN, 0, WHEEL_VERTS);
+            GLES20.glUniform4f(colUColor, 0.86f, 0.92f, 0.98f, 0.95f);
+            GLES20.glDrawArrays(GLES20.GL_LINE_LOOP, 0, WHEEL_VERTS);
+        }
     }
 
     private void drawAckermannArcs(OdometryTracker.Pose pose) {
@@ -1508,7 +1690,8 @@ public final class VavGlRenderer {
         double baseX = (gear == 5)
                 ? (vp.wheelbaseM + 0.05)
                 : (-vp.rearOverhangM - 0.05);
-        double halfTrack = vp.trackM * 0.5;
+        double halfTrack = (gear == 7 && VehicleProfile.CN7NPE.id.equals(vp.id)
+                ? vp.rearTrackM : vp.trackM) * 0.5;
         double steerRatio = (odom != null) ? odom.steerRatio() : vp.defaultSteerRatio;
         double sasOff = (odom != null) ? odom.sasOffsetDeg() : 0.0;
         double delta = Math.toRadians((pose.sasDeg - sasOff) / steerRatio);
@@ -1627,7 +1810,8 @@ public final class VavGlRenderer {
         if (now - lastHudUploadMs < HUD_UPDATE_INTERVAL_MS && lastHudUploadMs > 0L) {
             return;
         }
-        boolean warn = (session != null && session.odometry().isCanIncompatible());
+        boolean warn = session != null && (session.config().vehicleProfile.isFailClosed()
+                || session.odometry().isCanIncompatible());
         String text = session != null ? session.hudLine() : "VAV 0.5.18";
         if (text.equals(lastHudText) && warn == lastHudWarn && lastHudUploadMs > 0L) {
             return;
@@ -1782,6 +1966,7 @@ public final class VavGlRenderer {
         fuseUSCam = GLES20.glGetUniformLocation(progFuse, "sCam");
         fuseUSteps = GLES20.glGetUniformLocation(progFuse, "uSteps");
         fuseUPremulOut = GLES20.glGetUniformLocation(progFuse, "uPremulOut");
+        fuseUFootprintOnly = GLES20.glGetUniformLocation(progFuse, "uFootprintOnly");
 
         progVavBg = buildProgram("VAVBG", VS_VAV_BG, FS_VAV_BG);
         bgAPos = GLES20.glGetAttribLocation(progVavBg, "aPos");
@@ -1789,6 +1974,7 @@ public final class VavGlRenderer {
         bgUPoseBase = GLES20.glGetUniformLocation(progVavBg, "uPoseBase");
         bgUWorldSize = GLES20.glGetUniformLocation(progVavBg, "uWorldSize");
         bgUSWorld = GLES20.glGetUniformLocation(progVavBg, "sWorld");
+        bgUSFootprint = GLES20.glGetUniformLocation(progVavBg, "sFootprint");
 
         progWedge = buildProgram("WEDGE", VS_WEDGE, FS_WEDGE);
         wdgAPos = GLES20.glGetAttribLocation(progWedge, "aPos");
@@ -1800,11 +1986,15 @@ public final class VavGlRenderer {
         wdgUSCam = GLES20.glGetUniformLocation(progWedge, "sCam");
         wdgUSteps = GLES20.glGetUniformLocation(progWedge, "uSteps");
         wdgUInpaint = GLES20.glGetUniformLocation(progWedge, "uInpaint");
+        wdgUWorldUvBase = GLES20.glGetUniformLocation(progWedge, "uWorldUvBase");
+        wdgUSWorld = GLES20.glGetUniformLocation(progWedge, "sWorld");
+        wdgUSFootprint = GLES20.glGetUniformLocation(progWedge, "sFootprint");
 
         progSprite = buildProgram("SPRITE", VS_SPRITE, FS_SPRITE);
         sprAPos = GLES20.glGetAttribLocation(progSprite, "aPos");
         sprATex = GLES20.glGetAttribLocation(progSprite, "aTex");
         sprUSTex = GLES20.glGetUniformLocation(progSprite, "sTex");
+        sprUAlpha = GLES20.glGetUniformLocation(progSprite, "uAlpha");
 
         progColor = buildProgram("COLOR", VS_COLOR, FS_COLOR);
         colAPos = GLES20.glGetAttribLocation(progColor, "aPos");
@@ -1853,6 +2043,24 @@ public final class VavGlRenderer {
 
     private void createWorldFbo() {
         int[] ft = new int[1];
+        int[] fb = new int[1];
+        // RGB565 is ES2 color-renderable. Nearest sampling makes this a binary
+        // containment test, including across tile seams; it is not a color donor.
+        GLES20.glGenTextures(1, ft, 0);
+        texFootprintId = ft[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFootprintId);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB, FBO_SIZE, FBO_SIZE, 0,
+                GLES20.GL_RGB, GLES20.GL_UNSIGNED_SHORT_5_6_5, null);
+        GLES20.glGenFramebuffers(1, fb, 0);
+        fboFootprintId = fb[0];
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboFootprintId);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, texFootprintId, 0);
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            throw new IllegalStateException("Footprint FBO incomplete");
+        }
         GLES20.glGenTextures(1, ft, 0);
         texWorldId = ft[0];
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texWorldId);
@@ -1863,7 +2071,6 @@ public final class VavGlRenderer {
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, FBO_SIZE, FBO_SIZE, 0,
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
 
-        int[] fb = new int[1];
         GLES20.glGenFramebuffers(1, fb, 0);
         fboWorldId = fb[0];
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboWorldId);
@@ -1900,21 +2107,29 @@ public final class VavGlRenderer {
         if (hasWorldDepth) {
             GLES20.glDepthMask(true);
             GLES20.glClearDepthf(1.0f);
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+            clearWorldAndFootprint(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
         } else {
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            clearWorldAndFootprint(GLES20.GL_COLOR_BUFFER_BIT);
         }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
     }
 
-    private void createCarAndBadgeTextures(Context appCtx, ProbeSession sess) {
-        ensureStaticAssets(appCtx);
+    private void ensureCarTextures(Context appCtx, VehicleProfile vp) {
+        if (vp == null) vp = VehicleProfile.NIRO_EV;
+        String pkg = appCtx == null ? "" : appCtx.getPackageName();
+        if (texCarId != 0 && vp.id.equals(textureCarProfileId) && pkg.equals(textureCarPackage)) return;
         synchronized (ASSET_LOCK) {
+            ensureStaticAssets(appCtx, vp);
+            if (texCarId != 0) GLES20.glDeleteTextures(2, new int[]{texCarId, texShadowId}, 0);
             texCarId = uploadBitmapTexture(cachedCarBmp);
             texShadowId = uploadBitmapTexture(cachedShadowBmp);
-            texTitleId = uploadBitmapTexture(cachedTitleBmp);
+            if (texTitleId == 0) texTitleId = uploadBitmapTexture(cachedTitleBmp);
+            textureCarProfileId = vp.id;
+            textureCarPackage = pkg;
         }
+    }
 
+    private void createBadgeTextures(ProbeSession sess) {
         if (hudBmp != null && !hudBmp.isRecycled()) {
             hudBmp.recycle();
         }
@@ -1927,7 +2142,7 @@ public final class VavGlRenderer {
         hudTextPaint.setTextSize(18f);
         hudTextPaint.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
 
-        String initial = sess != null ? sess.hudLine() : "VAV 0.5.19";
+        String initial = sess != null ? sess.hudLine() : "VAV 0.5.20";
         lastHudText = initial;
         hudBmp.eraseColor(Color.TRANSPARENT);
         float tw = Math.min(HUD_BMP_W - 8f, hudTextPaint.measureText(initial) + 24f);
@@ -1977,9 +2192,9 @@ public final class VavGlRenderer {
         return bmp;
     }
 
-    private static Bitmap loadOemCarBitmap(Context context) {
+    private static Bitmap loadOemCarBitmap(Context context, String name) {
         try {
-            int resId = context.getResources().getIdentifier("cam_pdw_car", "drawable", context.getPackageName());
+            int resId = context.getResources().getIdentifier(name, "drawable", context.getPackageName());
             if (resId == 0) return null;
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inScaled = false;
@@ -2011,7 +2226,7 @@ public final class VavGlRenderer {
             if (scaled != cropped) cropped.recycle();
             return scaled;
         } catch (Throwable t) {
-            RearCameraHooks.logBoot("VavGlRenderer loadOemCar err: " + t);
+            RearCameraHooks.logBoot("VavGlRenderer loadOemCar " + name + " err: " + t);
             return null;
         }
     }

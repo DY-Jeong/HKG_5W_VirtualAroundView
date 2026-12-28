@@ -106,6 +106,7 @@ public final class VavMesh {
     }
 
     private static FuseMesh buildFuseMesh(VehicleProfile vp, double pitchOffsetDeg) {
+        boolean isCn7 = "cn7npe".equals(vp.id);
         int rows = FUSE_NX + 1;
         int cols = FUSE_NY + 1;
         int vCount = rows * cols;
@@ -117,11 +118,13 @@ public final class VavMesh {
         double[] uv = new double[2];
         for (int i = 0; i < rows; i++) {
             double t = (double) i / FUSE_NX;
-            double dBeh = 0.20 + (1.75 - 0.20) * Math.pow(t, 1.50);
+            double dBeh = isCn7 ? 0.20 + (3.60 - 0.20) * Math.pow(t, 1.45)
+                    : 0.20 + (1.75 - 0.20) * Math.pow(t, 1.50);
             double xv = vp.camX - dBeh;
             for (int j = 0; j < cols; j++) {
                 double ty = -1.0 + 2.0 * j / FUSE_NY;
-                double yv = 1.65 * (0.65 * ty + 0.35 * ty * ty * ty);
+                double yv = isCn7 ? 3.80 * (0.55 * ty + 0.45 * ty * ty * ty)
+                        : 1.65 * (0.65 * ty + 0.35 * ty * ty * ty);
 
                 int idx = i * cols + j;
                 int base = idx * FUSE_FLOATS_PER_VERT;
@@ -139,16 +142,20 @@ public final class VavMesh {
 
                     boolean inBounds = (uPx >= 24.0 && uPx <= 1255.0 && vPx >= vp.minVPx);
                     double nearFade = smoothstep(0.20, 0.36, dBeh);
-                    double farFade = 1.0 - smoothstep(1.20, 1.75, dBeh);
-                    double sideFade = 1.0 - smoothstep(1.20, 1.65, Math.abs(yv));
+                    double farFade = isCn7 ? 1.0 - smoothstep(2.60, 3.60, dBeh)
+                            : 1.0 - smoothstep(1.20, 1.75, dBeh);
+                    double sideFade = isCn7 ? 1.0 - smoothstep(2.80, 3.80, Math.abs(yv))
+                            : 1.0 - smoothstep(1.20, 1.65, Math.abs(yv));
                     double bmpFade = clamp(bumperMargin / 14.0, 0.0, 1.0);
-                    double dq = (dBeh - 0.58) / 0.55;
-                    double yq = yv / 1.15;
+                    double dq = isCn7 ? (dBeh - 0.65) / 0.70 : (dBeh - 0.58) / 0.55;
+                    double yq = isCn7 ? yv / 1.35 : yv / 1.15;
                     double quality = Math.exp(-(dq * dq) - 0.5 * (yq * yq))
                             * nearFade * farFade * sideFade * bmpFade;
                     double qDepth = inBounds ? clamp(0.95 - 0.90 * quality, 0.05, 0.95) : 0.99;
+                    double gain = isCn7 ? 0.45 + 0.55 * Math.exp(-0.5 * dq * dq - 0.25 * yq * yq)
+                            : 0.35 + 0.65 * Math.exp(-(dq * dq));
                     double baseAlpha = inBounds
-                            ? clamp(FUSE_MAX_ALPHA * nearFade * farFade * sideFade * bmpFade * (0.35 + 0.65 * Math.exp(-(dq * dq))), 0.0, FUSE_MAX_ALPHA)
+                            ? clamp(FUSE_MAX_ALPHA * nearFade * farFade * sideFade * bmpFade * gain, 0.0, FUSE_MAX_ALPHA)
                             : 0.0;
 
                     verts[base + 2] = (float) uN;
@@ -230,6 +237,7 @@ public final class VavMesh {
     }
 
     private static WedgeMesh buildWedgeMesh(VehicleProfile vp, double pitchOffsetDeg) {
+        boolean isCn7 = "cn7npe".equals(vp.id);
         int rows = WEDGE_NX + 1;
         int cols = WEDGE_NY + 1;
         int vCount = rows * cols;
@@ -239,13 +247,15 @@ public final class VavMesh {
         double[] uv = new double[2];
         for (int i = 0; i < rows; i++) {
             double t = (double) i / WEDGE_NX;
-            double dBeh = 0.18 + (0.82 - 0.18) * Math.pow(t, 1.35);
+            double dBeh = isCn7 ? 0.18 + (2.80 - 0.18) * Math.pow(t, 1.35)
+                    : 0.18 + (0.82 - 0.18) * Math.pow(t, 1.35);
             double xv = vp.camX - dBeh;
             float ndcY = 2.0f * (float) ((xv - VAV_X_MIN) / (VAV_X_MAX - VAV_X_MIN)) - 1.0f;
 
             for (int j = 0; j < cols; j++) {
                 double ty = -1.0 + 2.0 * j / WEDGE_NY;
-                double yv = 1.20 * (0.65 * ty + 0.35 * ty * ty * ty);
+                double yv = isCn7 ? 2.80 * (0.60 * ty + 0.40 * ty * ty * ty)
+                        : 1.20 * (0.65 * ty + 0.35 * ty * ty * ty);
                 float ndcX = (float) (-yv / VAV_Y_HALF);
 
                 int idx = i * cols + j;
@@ -264,8 +274,10 @@ public final class VavMesh {
 
                     boolean inBounds = (uPx >= 28.0 && uPx <= 1252.0 && vPx >= Math.max(310.0, vp.minVPx) && bumperMargin > 0.0);
                     double nearFade = smoothstep(0.18, 0.32, dBeh);
-                    double farFade = 1.0 - smoothstep(0.50, 0.82, dBeh);
-                    double sideFade = 1.0 - smoothstep(0.75, 1.20, Math.abs(yv));
+                    double farFade = isCn7 ? 1.0 - smoothstep(1.90, 2.80, dBeh)
+                            : 1.0 - smoothstep(0.50, 0.82, dBeh);
+                    double sideFade = isCn7 ? 1.0 - smoothstep(2.00, 2.80, Math.abs(yv))
+                            : 1.0 - smoothstep(0.75, 1.20, Math.abs(yv));
                     double bmpFade = clamp(bumperMargin / 14.0, 0.0, 1.0);
                     double alpha = inBounds
                             ? 0.78 * nearFade * farFade * sideFade * bmpFade

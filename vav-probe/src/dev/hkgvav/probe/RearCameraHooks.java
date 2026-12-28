@@ -130,6 +130,8 @@ public final class RearCameraHooks {
     }
 
     public static synchronized void install(ModContext mod, LoadedApp app) {
+        final VehicleProfile detectedProfile = SystemInspector.detectVehicleProfile();
+        if (!VavProbeEntry.cameraAllowed(mod, detectedProfile)) return;
         modCtx = mod;
         loadedApp = app;
         if (installed) return;
@@ -138,11 +140,10 @@ public final class RearCameraHooks {
         BootLogger.installCrashFlushHandler();
         syncFileLogging(mod);
         setCameraActiveFlag(false);
-        final VehicleProfile detectedProfile = SystemInspector.detectVehicleProfile();
         activeProfile = detectedProfile;
         BG_CAL_SIGNALS.setProfile(detectedProfile);
         AUTO_CAL.setVehicleProfile(detectedProfile);
-        logBoot("RearCameraHooks.install v0.5.19 in " + app.packageName + " (" + app.processName
+        logBoot("RearCameraHooks.install v0.5.20 in " + app.packageName + " (" + app.processName
                 + ") profile=" + detectedProfile.id
                 + " up=" + SystemClock.uptimeMillis()
                 + " boot=" + SystemInspector.getProp("sys.boot_completed")
@@ -236,7 +237,7 @@ public final class RearCameraHooks {
     private static void syncFileLogging(ModContext mod) {
         if (mod == null) return;
         String mode = mod.settingString("capture_mode", DEFAULT_CAPTURE_MODE);
-        boolean dbg = mod.settingBoolean("debug_logging", false);
+        boolean dbg = mod.settingBoolean("debug_logging", true);
         BootLogger.setFileLoggingEnabled(dbg || !DEFAULT_CAPTURE_MODE.equals(mode));
     }
 
@@ -1581,11 +1582,11 @@ public final class RearCameraHooks {
         cfg.previewFormat = mod.settingString("preview_format", "default");
         cfg.liveRearWedge = mod.settingBoolean("live_rear_wedge", true);
         cfg.showHudBadge = mod.settingBoolean("show_hud_badge", true);
-        cfg.recordVideo = mod.settingBoolean("record_video", false);
+        cfg.recordVideo = mod.settingBoolean("record_video", true);
         cfg.autoFallback = mod.settingBoolean("auto_fallback", true);
         cfg.coldBootPrewarm = mod.settingBoolean("cold_boot_prewarm", true);
         cfg.showReadyNotice = mod.settingBoolean("show_ready_notice", true);
-        cfg.debugLogging = mod.settingBoolean("debug_logging", false);
+        cfg.debugLogging = mod.settingBoolean("debug_logging", true);
         cfg.forceFallbackTest = mod.settingBoolean("force_fallback_test", false);
         cfg.hidePgsTest = mod.settingBoolean("hide_pgs_test", false);
         cfg.targetFps = parseIntSafe(mod.settingString("target_fps", "10"), 10);

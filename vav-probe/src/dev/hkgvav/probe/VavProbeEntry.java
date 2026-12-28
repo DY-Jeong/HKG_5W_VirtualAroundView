@@ -20,16 +20,37 @@ public final class VavProbeEntry extends ModEntry {
         if (app == null || !TARGET_PKG.equals(app.packageName)) {
             return;
         }
+        if (!cameraAllowed(mod, SystemInspector.detectVehicleProfile())) return;
         RearCameraHooks.install(mod, app);
     }
 
     @Override
     public void onSettingsChanged(ModContext mod) {
+        if (!cameraAllowed(mod, SystemInspector.detectVehicleProfile())) return;
         RearCameraHooks.onConfigOrEnableChanged(mod);
     }
 
     @Override
     public void onEnabled(ModContext mod, boolean enabled) {
+        if (!cameraAllowed(mod, SystemInspector.detectVehicleProfile())) return;
         RearCameraHooks.onConfigOrEnableChanged(mod);
+    }
+
+    private static volatile boolean provisionalLogged;
+
+    static boolean cameraAllowed(ModContext mod, VehicleProfile p) {
+        if (p.isFailClosed()) {
+            String msg = p.displayName + " [UNVERIFIED CAL/CAN - HOOKS BLOCKED]";
+            BootLogger.logAlways(msg);
+            mod.log(msg);
+            return false;
+        }
+        if (p.isProvisional() && !provisionalLogged) {
+            provisionalLogged = true;
+            String msg = p.statusTag() + " - provisional capture/recording enabled";
+            BootLogger.logAlways(msg);
+            mod.log(msg);
+        }
+        return true;
     }
 }

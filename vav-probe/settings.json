@@ -5,7 +5,7 @@
       "key": "capture_mode",
       "type": "choice",
       "default": "vav_live_gl",
-      "title": "Operating mode",
+      "title": "Operating mode (CN7NPE: provisional live GL capture & calibration mode)",
       "options": [
         { "value": "vav_live_gl", "title": "Virtual Around View — Real-Time GPU Split-Screen (Recommended)" },
         { "value": "camera_api_replace", "title": "Diagnostic Recorder: Standard Camera(0) + Frame Dump" },
@@ -174,13 +174,13 @@
     {
       "key": "record_video",
       "type": "toggle",
-      "default": false,
+      "default": true,
       "title": "Record camera + around view to USB on reverse (.mp4)"
     },
     {
       "key": "debug_logging",
       "type": "toggle",
-      "default": false,
+      "default": true,
       "title": "Enable session telemetry & USB debug logging (Diagnostic capture)"
     },
     {

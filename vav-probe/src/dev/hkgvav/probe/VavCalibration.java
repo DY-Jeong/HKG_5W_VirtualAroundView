@@ -96,6 +96,7 @@ public final class VavCalibration {
      */
     public static boolean projectGroundToImage(VehicleProfile vp, double xVeh, double yVeh, double pitchOffsetDeg, double[] outUv) {
         VehicleProfile p = (vp != null) ? vp : VehicleProfile.NIRO_EV;
+        if (p.isFailClosed()) return false;
         double dx = -(xVeh - p.camX);
         double dy = -yVeh;
         double dz = p.camZ;
