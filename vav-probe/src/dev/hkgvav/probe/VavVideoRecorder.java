@@ -92,6 +92,8 @@ public final class VavVideoRecorder {
 
     private long recStartNs = -1L;
     private long lastSubmitNs = -1L;
+    private final RecordingPolicy.PreviewPacing pacing = new RecordingPolicy.PreviewPacing();
+    private long frameIntervalNs = RecordingPolicy.MIN_FRAME_INTERVAL_NS;
     private long lastSubmitPtsUs = -1L;
     private volatile int submittedFrames;
     private volatile int skippedBusyFrames;
@@ -451,8 +453,18 @@ public final class VavVideoRecorder {
                 && (nowUptimeMs - startUptimeMs) >= RecordingPolicy.MAX_DURATION_MS;
     }
 
+    public void notePreviewRender(long nowNs) {
+        VehicleProfile vp = session != null ? session.config().vehicleProfile : null;
+        if (vp == null || !VehicleProfile.CN7NPE.id.equals(vp.id)) return;
+        long interval = pacing.onRender(nowNs);
+        if (interval != frameIntervalNs) {
+            frameIntervalNs = interval;
+            session.addEvent("cn7npe_rec_interval_ms=" + (interval / 1_000_000L));
+        }
+    }
+
     public boolean isOverdue(long nowNs) {
-        return lastSubmitNs < 0L || (nowNs - lastSubmitNs) >= (RecordingPolicy.MIN_FRAME_INTERVAL_NS * 2L);
+        return lastSubmitNs < 0L || (nowNs - lastSubmitNs) >= (frameIntervalNs * 2L);
     }
 
     /**
@@ -463,7 +475,7 @@ public final class VavVideoRecorder {
         if (!running || stopping) {
             return false;
         }
-        if (lastSubmitNs >= 0L && (nowNs - lastSubmitNs) < RecordingPolicy.MIN_FRAME_INTERVAL_NS) {
+        if (lastSubmitNs >= 0L && (nowNs - lastSubmitNs) < frameIntervalNs) {
             return false;
         }
         synchronized (slotLock) {

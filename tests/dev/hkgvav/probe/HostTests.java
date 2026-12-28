@@ -343,6 +343,7 @@ public final class HostTests {
         testVehicleProfileAndIkpe2CanDecoding();
         testCalibrationOverride();
         testDashboardModelParity();
+        testV0522UpstreamHardening();
         System.out.println("HostTests: ALL PASSED (" + passed + " checks)");
     }
 
@@ -2223,5 +2224,40 @@ public final class HostTests {
             prevDist = pg.cumDistM;
         }
         System.out.println("HostTests: OdometryAbsTailCut OK");
+    }
+
+    private static void testV0522UpstreamHardening() throws Exception {
+        // 1) Recording load dynamic backoff (PreviewPacing)
+        RecordingPolicy.PreviewPacing pace = new RecordingPolicy.PreviewPacing();
+        long nominal = RecordingPolicy.MIN_FRAME_INTERVAL_NS;
+        check(pace.onRender(0L) == nominal, "pacing starts nominal");
+        check(pace.onRender(100_000_000L) == nominal, "single slow frame stays nominal");
+        check(pace.onRender(200_000_000L) == 2L * nominal, "two slow frames within 1s double interval");
+        for (long t = 233_000_000L; t < 3_300_000_000L; t += 33_000_000L) {
+            pace.onRender(t);
+        }
+        check(pace.onRender(3_300_000_000L) == nominal, "pacing recovers after 3s of smooth frames");
+
+        // 2) Fallback PGS shader hardening (isBL/isRD/isNW + rSolid/bSolid) & uPgsFilter bypass
+        String glSrc = new String(Files.readAllBytes(Paths.get("vav-probe/src/dev/hkgvav/probe/VavGlRenderer.java")),
+                StandardCharsets.UTF_8);
+        check(!glSrc.contains("isRB("), "VavGlRenderer replaced broad isRB()");
+        check(glSrc.contains("bool isBL(") && glSrc.contains("bool isRD(") && glSrc.contains("bool isNW(")
+                && glSrc.contains("rSolid") && glSrc.contains("bSolid"),
+                "VavGlRenderer includes isBL/isRD/isNW and rSolid/bSolid fallback guards");
+
+        // 3) Multi-process guard & silent gear-R preopen + 2-sample gear-R debounce
+        String hooksSrc = new String(Files.readAllBytes(Paths.get("vav-probe/src/dev/hkgvav/probe/RearCameraHooks.java")),
+                StandardCharsets.UTF_8);
+        check(hooksSrc.contains("if (!installed || mod == null)"),
+                "RearCameraHooks guards onConfigOrEnableChanged against non-installed processes");
+        check(!hooksSrc.contains("gear_r_preopen_overlay_attached"),
+                "gear_r_preopen stays silent until stock RearCamera.open()");
+
+        String hsSrc = new String(Files.readAllBytes(Paths.get("vav-probe/src/dev/hkgvav/probe/HscanTelemetry.java")),
+                StandardCharsets.UTF_8);
+        check(hsSrc.contains("GEAR_R_DEBOUNCE_SAMPLES = 2") && hsSrc.contains("watcherGearRStreak"),
+                "HscanTelemetry debounces gear==7 transitions across 2 samples and resets on reconnect");
+        System.out.println("HostTests: v0.5.22 upstream hardening (rSolid/bSolid/isNW, preopen, pacing) OK");
     }
 }
