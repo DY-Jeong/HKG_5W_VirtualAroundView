@@ -75,6 +75,10 @@ public final class VavGlRenderer {
     public static synchronized void setFloorViewEnabled(boolean enabled) { floorViewEnabled = enabled; }
     public static synchronized boolean toggleFloorView() { return floorViewEnabled = !floorViewEnabled; }
 
+    private static volatile boolean sourcePgsHidden = false;
+    public static void setSourcePgsHidden(boolean hidden) { sourcePgsHidden = hidden; }
+    public static boolean isSourcePgsHidden() { return sourcePgsHidden; }
+
     static boolean supportsFloorView(VehicleProfile vp) {
         return vp != null && VehicleProfile.CN7NPE.id.equals(vp.id);
     }
@@ -179,6 +183,7 @@ public final class VavGlRenderer {
             + "uniform vec4 uSteps;\n"      // stepXx, stepXy, stepYx, stepYy
             + "uniform float uPremulOut;\n"
             + "uniform float uFootprintOnly;\n"
+            + "uniform float uPgsFilter;\n"
             + "varying vec2 vCamUv;\n"
             + "varying vec2 vMeta;\n"
             + "bool isRB(vec3 c) {\n"
@@ -197,47 +202,49 @@ public final class VavGlRenderer {
             + "  if (vMeta.x < 0.02 || vMeta.y <= 0.0) discard;\n"
             + "  if (uFootprintOnly > 0.5) { gl_FragColor = vec4(1.0); return; }\n"
             + "  vec4 c0 = texture2D(sCam, vCamUv);\n"
-            + "  vec2 d1 = uSteps.xy + uSteps.zw;\n"
-            + "  vec2 d2 = uSteps.xy - uSteps.zw;\n"
-            + "  vec3 s1 = texture2D(sCam, vCamUv - d1).rgb;\n"
-            + "  vec3 s2 = texture2D(sCam, vCamUv + d1).rgb;\n"
-            + "  vec3 s3 = texture2D(sCam, vCamUv - d2).rgb;\n"
-            + "  vec3 s4 = texture2D(sCam, vCamUv + d2).rgb;\n"
-            + "  vec3 s5 = texture2D(sCam, vCamUv - uSteps.xy).rgb;\n"
-            + "  vec3 s6 = texture2D(sCam, vCamUv + uSteps.xy).rgb;\n"
-            + "  vec3 s7 = texture2D(sCam, vCamUv - uSteps.zw).rgb;\n"
-            + "  vec3 s8 = texture2D(sCam, vCamUv + uSteps.zw).rgb;\n"
-            + "  if (isRB(c0.rgb) || isRB(s1) || isRB(s2) || isRB(s3) || isRB(s4)\n"
-            + "      || isRB(s5) || isRB(s6) || isRB(s7) || isRB(s8)) discard;\n"
-            + "  bool yAny = isYL(c0.rgb) || isYL(s1) || isYL(s2) || isYL(s3) || isYL(s4)\n"
-            + "      || isYL(s5) || isYL(s6) || isYL(s7) || isYL(s8);\n"
-            + "  if (yAny) {\n"
-            + "    vec2 w1 = d1 * 2.4;\n"
-            + "    vec2 w2 = d2 * 2.4;\n"
-            + "    bool ySolid = isYL(c0.rgb)\n"
-            + "        && isYL(texture2D(sCam, vCamUv - w1).rgb)\n"
-            + "        && isYL(texture2D(sCam, vCamUv + w1).rgb)\n"
-            + "        && isYL(texture2D(sCam, vCamUv - w2).rgb)\n"
-            + "        && isYL(texture2D(sCam, vCamUv + w2).rgb);\n"
-            + "    if (!ySolid) discard;\n"
-            + "  }\n"
-            + "  if (max(c0.r, max(c0.g, c0.b)) < 0.36) {\n"
-            + "    vec2 oX = uSteps.xy * 1.55;\n"
-            + "    vec2 oY = uSteps.zw * 1.55;\n"
-            + "    vec2 od1 = (oX + oY) * 0.72;\n"
-            + "    vec2 od2 = (oX - oY) * 0.72;\n"
-            + "    vec3 n1 = texture2D(sCam, vCamUv - oX).rgb;\n"
-            + "    vec3 n2 = texture2D(sCam, vCamUv + oX).rgb;\n"
-            + "    vec3 n3 = texture2D(sCam, vCamUv - oY).rgb;\n"
-            + "    vec3 n4 = texture2D(sCam, vCamUv + oY).rgb;\n"
-            + "    vec3 n5 = texture2D(sCam, vCamUv - od1).rgb;\n"
-            + "    vec3 n6 = texture2D(sCam, vCamUv + od1).rgb;\n"
-            + "    vec3 n7 = texture2D(sCam, vCamUv - od2).rgb;\n"
-            + "    vec3 n8 = texture2D(sCam, vCamUv + od2).rgb;\n"
-            + "    if (isRB(n1) || isRB(n2) || isRB(n3) || isRB(n4)\n"
-            + "        || isRB(n5) || isRB(n6) || isRB(n7) || isRB(n8)\n"
-            + "        || isYL(n1) || isYL(n2) || isYL(n3) || isYL(n4)\n"
-            + "        || isYL(n5) || isYL(n6) || isYL(n7) || isYL(n8)) discard;\n"
+            + "  if (uPgsFilter > 0.5) {\n"
+            + "    vec2 d1 = uSteps.xy + uSteps.zw;\n"
+            + "    vec2 d2 = uSteps.xy - uSteps.zw;\n"
+            + "    vec3 s1 = texture2D(sCam, vCamUv - d1).rgb;\n"
+            + "    vec3 s2 = texture2D(sCam, vCamUv + d1).rgb;\n"
+            + "    vec3 s3 = texture2D(sCam, vCamUv - d2).rgb;\n"
+            + "    vec3 s4 = texture2D(sCam, vCamUv + d2).rgb;\n"
+            + "    vec3 s5 = texture2D(sCam, vCamUv - uSteps.xy).rgb;\n"
+            + "    vec3 s6 = texture2D(sCam, vCamUv + uSteps.xy).rgb;\n"
+            + "    vec3 s7 = texture2D(sCam, vCamUv - uSteps.zw).rgb;\n"
+            + "    vec3 s8 = texture2D(sCam, vCamUv + uSteps.zw).rgb;\n"
+            + "    if (isRB(c0.rgb) || isRB(s1) || isRB(s2) || isRB(s3) || isRB(s4)\n"
+            + "        || isRB(s5) || isRB(s6) || isRB(s7) || isRB(s8)) discard;\n"
+            + "    bool yAny = isYL(c0.rgb) || isYL(s1) || isYL(s2) || isYL(s3) || isYL(s4)\n"
+            + "        || isYL(s5) || isYL(s6) || isYL(s7) || isYL(s8);\n"
+            + "    if (yAny) {\n"
+            + "      vec2 w1 = d1 * 2.4;\n"
+            + "      vec2 w2 = d2 * 2.4;\n"
+            + "      bool ySolid = isYL(c0.rgb)\n"
+            + "          && isYL(texture2D(sCam, vCamUv - w1).rgb)\n"
+            + "          && isYL(texture2D(sCam, vCamUv + w1).rgb)\n"
+            + "          && isYL(texture2D(sCam, vCamUv - w2).rgb)\n"
+            + "          && isYL(texture2D(sCam, vCamUv + w2).rgb);\n"
+            + "      if (!ySolid) discard;\n"
+            + "    }\n"
+            + "    if (max(c0.r, max(c0.g, c0.b)) < 0.36) {\n"
+            + "      vec2 oX = uSteps.xy * 1.55;\n"
+            + "      vec2 oY = uSteps.zw * 1.55;\n"
+            + "      vec2 od1 = (oX + oY) * 0.72;\n"
+            + "      vec2 od2 = (oX - oY) * 0.72;\n"
+            + "      vec3 n1 = texture2D(sCam, vCamUv - oX).rgb;\n"
+            + "      vec3 n2 = texture2D(sCam, vCamUv + oX).rgb;\n"
+            + "      vec3 n3 = texture2D(sCam, vCamUv - oY).rgb;\n"
+            + "      vec3 n4 = texture2D(sCam, vCamUv + oY).rgb;\n"
+            + "      vec3 n5 = texture2D(sCam, vCamUv - od1).rgb;\n"
+            + "      vec3 n6 = texture2D(sCam, vCamUv + od1).rgb;\n"
+            + "      vec3 n7 = texture2D(sCam, vCamUv - od2).rgb;\n"
+            + "      vec3 n8 = texture2D(sCam, vCamUv + od2).rgb;\n"
+            + "      if (isRB(n1) || isRB(n2) || isRB(n3) || isRB(n4)\n"
+            + "          || isRB(n5) || isRB(n6) || isRB(n7) || isRB(n8)\n"
+            + "          || isYL(n1) || isYL(n2) || isYL(n3) || isYL(n4)\n"
+            + "          || isYL(n5) || isYL(n6) || isYL(n7) || isYL(n8)) discard;\n"
+            + "    }\n"
             + "  }\n"
             + "  float glareW = (c0.r > 0.94 && c0.g > 0.94 && c0.b > 0.94) ? 0.25 : 1.0;\n"
             + "  float alpha = vMeta.x * glareW;\n"
@@ -370,6 +377,7 @@ public final class VavGlRenderer {
             + "uniform samplerExternalOES sCam;\n"
             + "uniform vec4 uSteps;\n"
             + "uniform float uInpaint;\n"
+            + "uniform float uPgsFilter;\n"
             + "uniform sampler2D sWorld;\n"
             + "uniform sampler2D sFootprint;\n"
             + "varying vec2 vCamUv;\n"
@@ -398,64 +406,66 @@ public final class VavGlRenderer {
             + "  if (vAlpha < 0.01) discard;\n"
             + "  float displayAlpha = vAlpha;\n"
             + "  vec4 liveC = texture2D(sCam, vCamUv);\n"
-            + "  vec2 d1 = uSteps.xy + uSteps.zw;\n"
-            + "  vec2 d2 = uSteps.xy - uSteps.zw;\n"
-            + "  vec3 s1 = texture2D(sCam, vCamUv - d1).rgb;\n"
-            + "  vec3 s2 = texture2D(sCam, vCamUv + d1).rgb;\n"
-            + "  vec3 s3 = texture2D(sCam, vCamUv - d2).rgb;\n"
-            + "  vec3 s4 = texture2D(sCam, vCamUv + d2).rgb;\n"
-            + "  vec3 s5 = texture2D(sCam, vCamUv - uSteps.xy).rgb;\n"
-            + "  vec3 s6 = texture2D(sCam, vCamUv + uSteps.xy).rgb;\n"
-            + "  vec3 s7 = texture2D(sCam, vCamUv - uSteps.zw).rgb;\n"
-            + "  vec3 s8 = texture2D(sCam, vCamUv + uSteps.zw).rgb;\n"
-            + "  bool isPgs = isRB(liveC.rgb) || isRB(s1) || isRB(s2) || isRB(s3) || isRB(s4)\n"
-            + "      || isRB(s5) || isRB(s6) || isRB(s7) || isRB(s8);\n"
-            + "  if (!isPgs) {\n"
-            + "    bool yAny = isYL(liveC.rgb) || isYL(s1) || isYL(s2) || isYL(s3) || isYL(s4)\n"
-            + "        || isYL(s5) || isYL(s6) || isYL(s7) || isYL(s8);\n"
-            + "    if (yAny) {\n"
-            + "      vec2 w1 = d1 * 2.4;\n"
-            + "      vec2 w2 = d2 * 2.4;\n"
-            + "      bool ySolid = isYL(liveC.rgb)\n"
-            + "          && isYL(texture2D(sCam, vCamUv - w1).rgb)\n"
-            + "          && isYL(texture2D(sCam, vCamUv + w1).rgb)\n"
-            + "          && isYL(texture2D(sCam, vCamUv - w2).rgb)\n"
-            + "          && isYL(texture2D(sCam, vCamUv + w2).rgb);\n"
-            + "      if (!ySolid) isPgs = true;\n"
+            + "  if (uPgsFilter > 0.5) {\n"
+            + "    vec2 d1 = uSteps.xy + uSteps.zw;\n"
+            + "    vec2 d2 = uSteps.xy - uSteps.zw;\n"
+            + "    vec3 s1 = texture2D(sCam, vCamUv - d1).rgb;\n"
+            + "    vec3 s2 = texture2D(sCam, vCamUv + d1).rgb;\n"
+            + "    vec3 s3 = texture2D(sCam, vCamUv - d2).rgb;\n"
+            + "    vec3 s4 = texture2D(sCam, vCamUv + d2).rgb;\n"
+            + "    vec3 s5 = texture2D(sCam, vCamUv - uSteps.xy).rgb;\n"
+            + "    vec3 s6 = texture2D(sCam, vCamUv + uSteps.xy).rgb;\n"
+            + "    vec3 s7 = texture2D(sCam, vCamUv - uSteps.zw).rgb;\n"
+            + "    vec3 s8 = texture2D(sCam, vCamUv + uSteps.zw).rgb;\n"
+            + "    bool isPgs = isRB(liveC.rgb) || isRB(s1) || isRB(s2) || isRB(s3) || isRB(s4)\n"
+            + "        || isRB(s5) || isRB(s6) || isRB(s7) || isRB(s8);\n"
+            + "    if (!isPgs) {\n"
+            + "      bool yAny = isYL(liveC.rgb) || isYL(s1) || isYL(s2) || isYL(s3) || isYL(s4)\n"
+            + "          || isYL(s5) || isYL(s6) || isYL(s7) || isYL(s8);\n"
+            + "      if (yAny) {\n"
+            + "        vec2 w1 = d1 * 2.4;\n"
+            + "        vec2 w2 = d2 * 2.4;\n"
+            + "        bool ySolid = isYL(liveC.rgb)\n"
+            + "            && isYL(texture2D(sCam, vCamUv - w1).rgb)\n"
+            + "            && isYL(texture2D(sCam, vCamUv + w1).rgb)\n"
+            + "            && isYL(texture2D(sCam, vCamUv - w2).rgb)\n"
+            + "            && isYL(texture2D(sCam, vCamUv + w2).rgb);\n"
+            + "        if (!ySolid) isPgs = true;\n"
+            + "      }\n"
             + "    }\n"
-            + "  }\n"
-            + "  if (isPgs) {\n"
-            + "    if (uInpaint < 0.5) discard;\n"
-            + "    vec3 accB = vec3(0.0);\n"
-            + "    vec3 accA = vec3(0.0);\n"
-            + "    float cntB = 0.0;\n"
-            + "    float cntA = 0.0;\n"
-            + "    vec2 o1 = uSteps.xy * 2.5;\n"
-            + "    vec2 o2 = uSteps.zw * 2.5;\n"
-            + "    donor(vCamUv - o1, accA, cntA, accB, cntB);\n"
-            + "    donor(vCamUv + o1, accA, cntA, accB, cntB);\n"
-            + "    donor(vCamUv - o2, accA, cntA, accB, cntB);\n"
-            + "    donor(vCamUv + o2, accA, cntA, accB, cntB);\n"
-            + "    if (cntA < 0.5) {\n"
-            + "      vec2 wideX = uSteps.xy * 4.8;\n"
-            + "      vec2 wideY = uSteps.zw * 4.8;\n"
-            + "      donor(vCamUv - wideX, accA, cntA, accB, cntB);\n"
-            + "      donor(vCamUv + wideX, accA, cntA, accB, cntB);\n"
-            + "      donor(vCamUv - wideY, accA, cntA, accB, cntB);\n"
-            + "      donor(vCamUv + wideY, accA, cntA, accB, cntB);\n"
-            + "      donor(vCamUv - wideX - wideY, accA, cntA, accB, cntB);\n"
-            + "      donor(vCamUv - wideX + wideY, accA, cntA, accB, cntB);\n"
-            + "      donor(vCamUv + wideX - wideY, accA, cntA, accB, cntB);\n"
-            + "      donor(vCamUv + wideX + wideY, accA, cntA, accB, cntB);\n"
-            + "    }\n"
-            + "    if (cntB >= 0.5) liveC.rgb = accB / cntB;\n"
-            + "    else if (cntA >= 0.5) liveC.rgb = accA / cntA;\n"
-            + "    else discard;\n"
+            + "    if (isPgs) {\n"
+            + "      if (uInpaint < 0.5) discard;\n"
+            + "      vec3 accB = vec3(0.0);\n"
+            + "      vec3 accA = vec3(0.0);\n"
+            + "      float cntB = 0.0;\n"
+            + "      float cntA = 0.0;\n"
+            + "      vec2 o1 = uSteps.xy * 2.5;\n"
+            + "      vec2 o2 = uSteps.zw * 2.5;\n"
+            + "      donor(vCamUv - o1, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv + o1, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv - o2, accA, cntA, accB, cntB);\n"
+            + "      donor(vCamUv + o2, accA, cntA, accB, cntB);\n"
+            + "      if (cntA < 0.5) {\n"
+            + "        vec2 wideX = uSteps.xy * 4.8;\n"
+            + "        vec2 wideY = uSteps.zw * 4.8;\n"
+            + "        donor(vCamUv - wideX, accA, cntA, accB, cntB);\n"
+            + "        donor(vCamUv + wideX, accA, cntA, accB, cntB);\n"
+            + "        donor(vCamUv - wideY, accA, cntA, accB, cntB);\n"
+            + "        donor(vCamUv + wideY, accA, cntA, accB, cntB);\n"
+            + "        donor(vCamUv - wideX - wideY, accA, cntA, accB, cntB);\n"
+            + "        donor(vCamUv - wideX + wideY, accA, cntA, accB, cntB);\n"
+            + "        donor(vCamUv + wideX - wideY, accA, cntA, accB, cntB);\n"
+            + "        donor(vCamUv + wideX + wideY, accA, cntA, accB, cntB);\n"
+            + "      }\n"
+            + "      if (cntB >= 0.5) liveC.rgb = accB / cntB;\n"
+            + "      else if (cntA >= 0.5) liveC.rgb = accA / cntA;\n"
+            + "      else discard;\n"
             // A live overlay normally fades onto floor. Where the guide removed that
             // floor too, fade the donor like background floor, not onto empty slate.
-            + "    if (texture2D(sFootprint, vWorldUv).r > 0.5) {\n"
-            + "      float atlasVis = smoothstep(0.03, 0.16, texture2D(sWorld, vWorldUv).a);\n"
-            + "      displayAlpha = mix(max(vAlpha, smoothstep(0.03, 0.16, vAlpha)), vAlpha, atlasVis);\n"
+            + "      if (texture2D(sFootprint, vWorldUv).r > 0.5) {\n"
+            + "        float atlasVis = smoothstep(0.03, 0.16, texture2D(sWorld, vWorldUv).a);\n"
+            + "        displayAlpha = mix(max(vAlpha, smoothstep(0.03, 0.16, vAlpha)), vAlpha, atlasVis);\n"
+            + "      }\n"
             + "    }\n"
             + "  }\n"
             + "  gl_FragColor = vec4(liveC.rgb, displayAlpha);\n"
@@ -578,6 +588,7 @@ public final class VavGlRenderer {
 
     private int progFuse;
     private int fuseUFootprintOnly;
+    private int fuseUPgsFilter;
     private int fuseAVeh, fuseACamUv, fuseAMeta, fuseUPoseBase, fuseUCamX, fuseUCamYawCS, fuseUWorldSize, fuseUTileOff, fuseUTexMat, fuseUDepthBias, fuseUSCam, fuseUSteps, fuseUPremulOut;
 
     private int progVavBg;
@@ -585,7 +596,7 @@ public final class VavGlRenderer {
     private int bgAPos, bgATex, bgUPoseBase, bgUWorldSize, bgUSWorld;
 
     private int progWedge;
-    private int wdgUWorldUvBase, wdgUSWorld, wdgUSFootprint;
+    private int wdgUWorldUvBase, wdgUSWorld, wdgUSFootprint, wdgUPgsFilter;
     private int wdgAPos, wdgACamUv, wdgAAlpha, wdgUTexMat, wdgUCamX, wdgUCamYawCS, wdgUSCam, wdgUSteps, wdgUInpaint;
 
     private int progSprite;
@@ -786,6 +797,7 @@ public final class VavGlRenderer {
         this.callbacks = null;
         this.hasLatchedFrame = false;
         this.hasEverReceivedFrame = false;
+        sourcePgsHidden = false;
     }
 
     public void onGlContextLost() {
@@ -1422,6 +1434,7 @@ public final class VavGlRenderer {
         GLES20.glUniform1f(fuseUDepthBias, depthBias);
         GLES20.glUniform1f(fuseUPremulOut, useDstOver ? 1.0f : 0.0f);
         GLES20.glUniform1f(fuseUFootprintOnly, 0.0f);
+        GLES20.glUniform1f(fuseUPgsFilter, sourcePgsHidden ? 0.0f : 1.0f);
 
         float dxN = 5.6f / 720.0f;
         float dyN = 3.0f / 240.0f;
@@ -1622,6 +1635,7 @@ public final class VavGlRenderer {
                 texMat[0] * dxN, texMat[1] * dxN,
                 texMat[4] * dyN, texMat[5] * dyN);
         GLES20.glUniform1f(wdgUInpaint, (pose == null || pose.cumDistM < 1.60) ? 1.0f : 0.0f);
+        GLES20.glUniform1f(wdgUPgsFilter, sourcePgsHidden ? 0.0f : 1.0f);
 
         int stride = VavMesh.WEDGE_FLOATS_PER_VERT * 4;
         wedgeVertBuf.position(0);
@@ -1967,6 +1981,7 @@ public final class VavGlRenderer {
         fuseUSteps = GLES20.glGetUniformLocation(progFuse, "uSteps");
         fuseUPremulOut = GLES20.glGetUniformLocation(progFuse, "uPremulOut");
         fuseUFootprintOnly = GLES20.glGetUniformLocation(progFuse, "uFootprintOnly");
+        fuseUPgsFilter = GLES20.glGetUniformLocation(progFuse, "uPgsFilter");
 
         progVavBg = buildProgram("VAVBG", VS_VAV_BG, FS_VAV_BG);
         bgAPos = GLES20.glGetAttribLocation(progVavBg, "aPos");
@@ -1986,6 +2001,7 @@ public final class VavGlRenderer {
         wdgUSCam = GLES20.glGetUniformLocation(progWedge, "sCam");
         wdgUSteps = GLES20.glGetUniformLocation(progWedge, "uSteps");
         wdgUInpaint = GLES20.glGetUniformLocation(progWedge, "uInpaint");
+        wdgUPgsFilter = GLES20.glGetUniformLocation(progWedge, "uPgsFilter");
         wdgUWorldUvBase = GLES20.glGetUniformLocation(progWedge, "uWorldUvBase");
         wdgUSWorld = GLES20.glGetUniformLocation(progWedge, "sWorld");
         wdgUSFootprint = GLES20.glGetUniformLocation(progWedge, "sFootprint");
@@ -2142,7 +2158,7 @@ public final class VavGlRenderer {
         hudTextPaint.setTextSize(18f);
         hudTextPaint.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
 
-        String initial = sess != null ? sess.hudLine() : "VAV 0.5.20";
+        String initial = sess != null ? sess.hudLine() : "VAV 0.5.21";
         lastHudText = initial;
         hudBmp.eraseColor(Color.TRANSPARENT);
         float tw = Math.min(HUD_BMP_W - 8f, hudTextPaint.measureText(initial) + 24f);

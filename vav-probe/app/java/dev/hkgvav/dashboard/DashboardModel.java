@@ -243,10 +243,10 @@ public final class DashboardModel {
                 "후진 1.0초 후 순정 카메라 복귀 동작 테스트용",
                 false));
 
-        list.add(toggle("hide_pgs_test", CAT_DIAGNOSTIC,
-                "순정 가이드라인 원천 OFF 테스트",
-                "후진 시 IPgsService 가이드라인 OFF 요청·API 덤프 (종료 시 복구)",
-                false));
+        list.add(toggle("hide_stock_pgs", CAT_DIAGNOSTIC,
+                "순정 가이드라인 원천 OFF (권장)",
+                "후진 시 IPgsService로 순정 가이드라인을 끄고 색 필터 오탐·잔상 제거 (종료 시 자동 복구)",
+                true));
 
         list.add(segmented("target_fps", CAT_DIAGNOSTIC,
                 "진단 프레임 덤프 FPS",

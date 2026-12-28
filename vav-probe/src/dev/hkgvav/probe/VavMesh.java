@@ -8,6 +8,8 @@ package dev.hkgvav.probe;
 public final class VavMesh {
     public static final int FUSE_NX = 24;
     public static final int FUSE_NY = 28;
+    public static final int CN7_FUSE_NX = 36;
+    public static final int CN7_FUSE_NY = 44;
     public static final int FUSE_FLOATS_PER_VERT = 7; // xv, yv, uN, vN, baseAlpha, bumperMargin, qDepth
 
     public static final int WEDGE_NX = 16;
@@ -107,8 +109,10 @@ public final class VavMesh {
 
     private static FuseMesh buildFuseMesh(VehicleProfile vp, double pitchOffsetDeg) {
         boolean isCn7 = "cn7npe".equals(vp.id);
-        int rows = FUSE_NX + 1;
-        int cols = FUSE_NY + 1;
+        int nx = isCn7 ? CN7_FUSE_NX : FUSE_NX;
+        int ny = isCn7 ? CN7_FUSE_NY : FUSE_NY;
+        int rows = nx + 1;
+        int cols = ny + 1;
         int vCount = rows * cols;
         float[] verts = new float[vCount * FUSE_FLOATS_PER_VERT];
         boolean[] valid = new boolean[vCount];
@@ -117,12 +121,12 @@ public final class VavMesh {
 
         double[] uv = new double[2];
         for (int i = 0; i < rows; i++) {
-            double t = (double) i / FUSE_NX;
+            double t = (double) i / nx;
             double dBeh = isCn7 ? 0.20 + (3.60 - 0.20) * Math.pow(t, 1.45)
                     : 0.20 + (1.75 - 0.20) * Math.pow(t, 1.50);
             double xv = vp.camX - dBeh;
             for (int j = 0; j < cols; j++) {
-                double ty = -1.0 + 2.0 * j / FUSE_NY;
+                double ty = -1.0 + 2.0 * j / ny;
                 double yv = isCn7 ? 3.80 * (0.55 * ty + 0.45 * ty * ty * ty)
                         : 1.65 * (0.65 * ty + 0.35 * ty * ty * ty);
 
@@ -157,11 +161,17 @@ public final class VavMesh {
                     double baseAlpha = inBounds
                             ? clamp(FUSE_MAX_ALPHA * nearFade * farFade * sideFade * bmpFade * gain, 0.0, FUSE_MAX_ALPHA)
                             : 0.0;
+                    // On CN7NPE's wide mesh, use signed pixel distance to all 4 FOV borders so
+                    // boundary triangles clip smoothly per-pixel instead of stair-stepping by grid cell.
+                    double clipMargin = isCn7
+                            ? Math.min(Math.min(bumperMargin, vPx - vp.minVPx),
+                                    Math.min(uPx - 24.0, 1255.0 - uPx))
+                            : (inBounds ? bumperMargin : Math.min(bumperMargin, -0.5));
 
                     verts[base + 2] = (float) uN;
                     verts[base + 3] = (float) vN;
                     verts[base + 4] = (float) baseAlpha;
-                    verts[base + 5] = (float) (inBounds ? bumperMargin : Math.min(bumperMargin, -0.5));
+                    verts[base + 5] = (float) clipMargin;
                     verts[base + 6] = (float) qDepth;
 
                     valid[idx] = inBounds;
@@ -177,11 +187,11 @@ public final class VavMesh {
             }
         }
 
-        short[] tmpIdx = new short[FUSE_NX * FUSE_NY * 6];
+        short[] tmpIdx = new short[nx * ny * 6];
         boolean[] used = new boolean[vCount];
         int k = 0;
-        for (int i = 0; i < FUSE_NX; i++) {
-            for (int j = 0; j < FUSE_NY; j++) {
+        for (int i = 0; i < nx; i++) {
+            for (int j = 0; j < ny; j++) {
                 int v00 = i * cols + j;
                 int v10 = (i + 1) * cols + j;
                 int v01 = v00 + 1;

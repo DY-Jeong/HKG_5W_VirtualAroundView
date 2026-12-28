@@ -226,8 +226,18 @@ public final class HostTests {
 
         VavMesh cnMesh = VavMesh.forProfileAndPitch(VehicleProfile.CN7NPE, 2.0);
         VavMesh.FuseMesh fuse = cnMesh.fuse;
+        check(fuse.vertexCount == (VavMesh.CN7_FUSE_NX + 1) * (VavMesh.CN7_FUSE_NY + 1),
+                "CN7NPE denser fuse grid: " + fuse.vertexCount);
         check(fuse.indexCount > 200 && cnMesh.wedge.indexCount > 100, "CN7NPE emitted mesh triangles");
         check(fuse.minXv <= -3.8f && fuse.maxYv >= 3.2f && fuse.minYv <= -3.2f, "CN7NPE wide fuse bounds");
+        boolean sawSmoothNegClip = false;
+        for (int b = 0; b < fuse.vertices.length; b += VavMesh.FUSE_FLOATS_PER_VERT) {
+            if (fuse.vertices[b + 5] < -1.5f) {
+                sawSmoothNegClip = true;
+                break;
+            }
+        }
+        check(sawSmoothNegClip, "CN7NPE fuse uses smooth signed FOV clip margin");
         double radius = Math.hypot(fuse.minXv - 0.70, Math.max(Math.abs(fuse.minYv), Math.abs(fuse.maxYv)));
         check(radius < 6.60, "CN7NPE fuse inside active toroidal window: " + radius);
         System.out.printf(Locale.US, "CN7NPE emitted fuse minX=%.6f Y=[%.6f,%.6f] radius=%.6f m%n",
@@ -497,6 +507,10 @@ public final class HostTests {
             }
             String symbol = redeclared(shader.toString());
             check(symbol == null, field.group(1) + ": redeclared " + symbol);
+            if ("FS_FUSE".equals(field.group(1)) || "FS_WEDGE".equals(field.group(1))) {
+                check(shader.toString().contains("uniform float uPgsFilter;"),
+                        field.group(1) + ": declares uPgsFilter uniform");
+            }
             checked++;
         }
         check(checked >= 12, "all renderer shaders found");
@@ -1801,9 +1815,18 @@ public final class HostTests {
         DashboardModel.SettingSpec pSz = DashboardModel.findByKey("preview_size");
         check(pSz != null && "default".equals(pSz.defaultStr), "preview_size defaults to default");
 
-        DashboardModel.SettingSpec hidePgs = DashboardModel.findByKey("hide_pgs_test");
-        check(hidePgs != null && hidePgs.kind == DashboardModel.KIND_TOGGLE && !hidePgs.defaultBool,
-                "hide_pgs_test toggle defaults to false");
+        DashboardModel.SettingSpec hidePgs = DashboardModel.findByKey("hide_stock_pgs");
+        check(hidePgs != null && hidePgs.kind == DashboardModel.KIND_TOGGLE && hidePgs.defaultBool,
+                "hide_stock_pgs toggle defaults to true");
+
+        check(!VavGlRenderer.isSourcePgsHidden(), "sourcePgsHidden defaults to false");
+        try {
+            VavGlRenderer.setSourcePgsHidden(true);
+            check(VavGlRenderer.isSourcePgsHidden(), "setSourcePgsHidden(true) enables PGS filter bypass");
+        } finally {
+            VavGlRenderer.setSourcePgsHidden(false);
+        }
+        check(!VavGlRenderer.isSourcePgsHidden(), "sourcePgsHidden restored to false");
 
         // Verify auto_cal parser (v=2)
         String parsed = DashboardModel.parseAutoCalSummary(

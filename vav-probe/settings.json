@@ -190,10 +190,10 @@
       "title": "Test only: force stock camera fallback 1.0s after reverse entry"
     },
     {
-      "key": "hide_pgs_test",
+      "key": "hide_stock_pgs",
       "type": "toggle",
-      "default": false,
-      "title": "Test only: request IPgsService PGS guide lines OFF during reverse & dump PGS API"
+      "default": true,
+      "title": "Auto-hide stock PGS guide lines via IPgsService during reverse & bypass RGB PGS filter (restores on exit)"
     },
     {
       "key": "target_fps",

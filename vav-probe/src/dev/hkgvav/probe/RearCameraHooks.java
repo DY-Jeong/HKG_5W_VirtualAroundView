@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import hmgapi.hook.Hooks;
 import hmgapi.hook.LoadedApp;
@@ -69,6 +70,15 @@ public final class RearCameraHooks {
             return t;
         }
     });
+    private static final ExecutorService PGS_EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "vav-pgs");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    private static final AtomicInteger PGS_SESSION_GEN = new AtomicInteger(0);
     private static final ThreadLocal<Boolean> IN_INTERNAL = new ThreadLocal<Boolean>() {
         @Override
         protected Boolean initialValue() {
@@ -95,7 +105,6 @@ public final class RearCameraHooks {
     private static volatile boolean preOpenedByGearR;
     private static volatile boolean pgsTestApplied = false;
     private static volatile int pgsStateBefore = -1;
-    private static volatile boolean pgsApiDumpedOnce = false;
     private static volatile boolean stockAdopted;
     private static volatile boolean coldPrewarmAttempted;
     private static volatile boolean cmControlDisabled;
@@ -143,7 +152,7 @@ public final class RearCameraHooks {
         activeProfile = detectedProfile;
         BG_CAL_SIGNALS.setProfile(detectedProfile);
         AUTO_CAL.setVehicleProfile(detectedProfile);
-        logBoot("RearCameraHooks.install v0.5.20 in " + app.packageName + " (" + app.processName
+        logBoot("RearCameraHooks.install v0.5.21 in " + app.packageName + " (" + app.processName
                 + ") profile=" + detectedProfile.id
                 + " up=" + SystemClock.uptimeMillis()
                 + " boot=" + SystemInspector.getProp("sys.boot_completed")
@@ -1039,7 +1048,7 @@ public final class RearCameraHooks {
         sess.addEvent("trigger=gear_r_preopen bypass=true");
         activeSession = sess;
         activeCamera = cachedRc;
-        maybeApplyHidePgsTest(ctx, sess, cfg);
+        maybeApplyHideStockPgs(ctx, sess, cfg);
 
         SplitScreenGuard.onVavStart(ctx, sess);
         final VavLiveGlBridge vb = new VavLiveGlBridge();
@@ -1142,7 +1151,7 @@ public final class RearCameraHooks {
         sess.addEvent("trigger=" + trigger + " bypass=" + !releaseStockCam);
         activeSession = sess;
         activeCamera = rc;
-        maybeApplyHidePgsTest(ctx, sess, cfg);
+        maybeApplyHideStockPgs(ctx, sess, cfg);
 
         if (releaseStockCam) {
             IN_INTERNAL.set(Boolean.TRUE);
@@ -1217,7 +1226,7 @@ public final class RearCameraHooks {
         }
         sess.addEvent("trigger=" + trigger + " idOpened=" + id1OpenedId);
         activeSession = sess;
-        maybeApplyHidePgsTest(ctx, sess, cfg);
+        maybeApplyHideStockPgs(ctx, sess, cfg);
 
         if ("telemetry_only".equals(cfg.captureMode)) {
             sess.setActiveCallbackKind("telemetry_only");
@@ -1406,6 +1415,7 @@ public final class RearCameraHooks {
 
         stopCaptureBridges();
         SplitScreenGuard.onVavStop();
+        maybeRestoreHideStockPgs(loadedApp != null ? loadedApp.context : null, false);
         boolean closed = VavLiveGlBridge.awaitCameraClosed(1500L);
         expectedSess.addEvent("stock_dd_await_close ok=" + closed);
 
@@ -1506,7 +1516,8 @@ public final class RearCameraHooks {
         }
         if (!keepPendingIdOpen) {
             setCameraActiveFlag(false);
-            maybeRestoreHidePgsTest(loadedApp != null ? loadedApp.context : null);
+            boolean isRestart = (reason != null && reason.startsWith("restart_"));
+            maybeRestoreHideStockPgs(loadedApp != null ? loadedApp.context : null, isRestart);
         }
         if (AUTO_CAL.isDirty()) {
             lastAutoCalSaveMs = SystemClock.uptimeMillis();
@@ -1588,7 +1599,7 @@ public final class RearCameraHooks {
         cfg.showReadyNotice = mod.settingBoolean("show_ready_notice", true);
         cfg.debugLogging = mod.settingBoolean("debug_logging", true);
         cfg.forceFallbackTest = mod.settingBoolean("force_fallback_test", false);
-        cfg.hidePgsTest = mod.settingBoolean("hide_pgs_test", false);
+        cfg.hideStockPgs = mod.settingBoolean("hide_stock_pgs", true);
         cfg.targetFps = parseIntSafe(mod.settingString("target_fps", "10"), 10);
         cfg.maxDurationSec = parseIntSafe(mod.settingString("max_duration_sec", "90"), 90);
         cfg.maxSessionMb = parseIntSafe(mod.settingString("max_session_mb", "40"), 40);
@@ -1598,61 +1609,118 @@ public final class RearCameraHooks {
         return cfg;
     }
 
-    private static void maybeApplyHidePgsTest(
+    private static void maybeApplyHideStockPgs(
             final Context ctx,
             final ProbeSession sess,
             final ProbeSession.Config cfg) {
-        if (cfg == null || !cfg.hidePgsTest) {
+        VavGlRenderer.setSourcePgsHidden(false);
+        if (cfg == null || !cfg.hideStockPgs
+                || !DEFAULT_CAPTURE_MODE.equals(cfg.captureMode)
+                || cfg.vehicleProfile == null
+                || !VehicleProfile.CN7NPE.id.equals(cfg.vehicleProfile.id)) {
             return;
         }
-        FLAG_EXECUTOR.execute(new Runnable() {
+        final int myGen = PGS_SESSION_GEN.incrementAndGet();
+        PGS_EXECUTOR.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (!pgsApiDumpedOnce) {
-                        pgsApiDumpedOnce = true;
-                        String summary = SystemInspector.dumpPgsApiSummary(ctx);
-                        BootLogger.logAlways("pgs_api_dump:\n" + summary);
+                    if (PGS_SESSION_GEN.get() != myGen) {
+                        return;
                     }
                     int before = SystemInspector.queryRvmGuideLineState(ctx);
-                    pgsStateBefore = before;
-                    pgsTestApplied = true;
-                    String res = SystemInspector.requestRvmGuideLineState(ctx, 1);
-                    try {
-                        Thread.sleep(150L);
-                    } catch (InterruptedException ignored) {
+                    if (before == 1) {
+                        if (PGS_SESSION_GEN.get() != myGen) {
+                            return;
+                        }
+                        VavGlRenderer.setSourcePgsHidden(true);
+                        String msg = "pgs_source_off already_off=1";
+                        BootLogger.logAlways(msg);
+                        if (sess != null) {
+                            sess.addEvent(msg);
+                        }
+                        return;
                     }
-                    int after = SystemInspector.queryRvmGuideLineState(ctx);
-                    String msg = "pgs_test_off before=" + before + " req(1)=" + res + " after=" + after;
-                    BootLogger.logAlways(msg);
-                    if (sess != null) {
-                        sess.addEvent(msg);
+                    if (!pgsTestApplied) {
+                        pgsStateBefore = before;
+                        pgsTestApplied = true;
+                    }
+                    long tReq = SystemClock.uptimeMillis();
+                    String res = SystemInspector.requestRvmGuideLineState(ctx, 1);
+                    int after = -1;
+                    for (int attempt = 0; attempt < 8; attempt++) {
+                        try {
+                            Thread.sleep(50L);
+                        } catch (InterruptedException ignored) {
+                        }
+                        if (PGS_SESSION_GEN.get() != myGen) {
+                            return;
+                        }
+                        after = SystemInspector.queryRvmGuideLineState(ctx);
+                        if (after == 1) {
+                            break;
+                        }
+                    }
+                    long waitMs = Math.max(0L, SystemClock.uptimeMillis() - tReq);
+                    if (after == 1) {
+                        // Allow 2-3 camera frames to flush any buffered PGS-ON frame before
+                        // clearing the mosaic and bypassing the RGB PGS filter.
+                        try {
+                            Thread.sleep(120L);
+                        } catch (InterruptedException ignored) {
+                        }
+                        if (PGS_SESSION_GEN.get() != myGen) {
+                            return;
+                        }
+                        VavGlRenderer.setSourcePgsHidden(true);
+                        VavGlEngine.get().renderer().requestResetMosaic();
+                        String msg = "pgs_source_off confirmed before=" + before
+                                + " req(1)=" + res + " after=1 waitMs=" + waitMs;
+                        BootLogger.logAlways(msg);
+                        if (sess != null) {
+                            sess.addEvent(msg);
+                        }
+                    } else {
+                        String msg = "pgs_source_off fallback_filter before=" + before
+                                + " req(1)=" + res + " after=" + after + " waitMs=" + waitMs;
+                        BootLogger.logAlways(msg);
+                        if (sess != null) {
+                            sess.addEvent(msg);
+                        }
                     }
                 } catch (Throwable t) {
-                    BootLogger.logAlways("pgs_test_off err: " + t);
+                    BootLogger.logAlways("pgs_source_off err: " + t);
                 }
             }
         });
     }
 
-    private static void maybeRestoreHidePgsTest(final Context ctx) {
+    private static void maybeRestoreHideStockPgs(final Context ctx, final boolean allowCancelByNewSession) {
+        VavGlRenderer.setSourcePgsHidden(false);
+        final int myGen = PGS_SESSION_GEN.incrementAndGet();
         if (!pgsTestApplied) {
             return;
         }
-        pgsTestApplied = false;
-        final int prev = pgsStateBefore;
-        pgsStateBefore = -1;
-        final int restoreTarget = (prev == 1 || prev == 2) ? prev : 2;
-        FLAG_EXECUTOR.execute(new Runnable() {
+        PGS_EXECUTOR.execute(new Runnable() {
             @Override
             public void run() {
                 try {
+                    if (allowCancelByNewSession && PGS_SESSION_GEN.get() != myGen) {
+                        return;
+                    }
+                    if (!pgsTestApplied) {
+                        return;
+                    }
+                    pgsTestApplied = false;
+                    int prev = pgsStateBefore;
+                    pgsStateBefore = -1;
+                    int restoreTarget = (prev == 1 || prev == 2) ? prev : 2;
                     String res = SystemInspector.requestRvmGuideLineState(ctx, restoreTarget);
                     int after = SystemInspector.queryRvmGuideLineState(ctx);
-                    BootLogger.logAlways("pgs_test_restore prev=" + prev
+                    BootLogger.logAlways("pgs_source_restore prev=" + prev
                             + " req(" + restoreTarget + ")=" + res + " after=" + after);
                 } catch (Throwable t) {
-                    BootLogger.logAlways("pgs_test_restore err: " + t);
+                    BootLogger.logAlways("pgs_source_restore err: " + t);
                 }
             }
         });
